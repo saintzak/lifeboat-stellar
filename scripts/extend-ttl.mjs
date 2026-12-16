@@ -1,30 +1,39 @@
+import { Keypair } from "@stellar/stellar-sdk";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { delimiter, resolve } from "node:path";
 import { homedir } from "node:os";
+import { delimiter, resolve } from "node:path";
+import { createRpcServer, ensureFundedTestnetKeypair } from "../src/lib/soroban/lifeboatClient.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const DEPLOYER_PATH = resolve(ROOT, ".testnet-deployer.json");
 const PROOFS_PATH = resolve(ROOT, "deployments", "testnet-proofs.json");
-const LEDGERS_TO_EXTEND = process.env.LIFEBOAT_TTL_LEDGERS || "500000";
+// Testnet StateArchival maxEntryTtl is 3,110,400 ledgers (~196 days at ~5.47 s/ledger).
+const LEDGERS_TO_EXTEND = process.env.LIFEBOAT_TTL_LEDGERS || "3000000";
 
-if (!existsSync(DEPLOYER_PATH)) {
-  throw new Error(
-    "Missing .testnet-deployer.json in repo root. Run `npm run deploy:testnet` first or set up deployer credentials.",
-  );
-}
 if (!existsSync(PROOFS_PATH)) {
   throw new Error("Missing deployments/testnet-proofs.json.");
 }
 
-const deployer = JSON.parse(readFileSync(DEPLOYER_PATH, "utf8"));
+async function resolveFeePayer() {
+  if (existsSync(DEPLOYER_PATH)) {
+    const saved = JSON.parse(readFileSync(DEPLOYER_PATH, "utf8"));
+    return Keypair.fromSecret(saved.secret);
+  }
+  const ephemeral = Keypair.random();
+  console.log(`Funding ephemeral Testnet TTL fee-payer via Friendbot: ${ephemeral.publicKey()}`);
+  await ensureFundedTestnetKeypair(ephemeral, createRpcServer());
+  return ephemeral;
+}
+
+const feePayer = await resolveFeePayer();
 const proofs = JSON.parse(readFileSync(PROOFS_PATH, "utf8"));
 
 const cargoBin = resolve(homedir(), ".cargo", "bin");
 const childEnv = {
   ...process.env,
   PATH: `${cargoBin}${delimiter}${process.env.PATH ?? ""}`,
-  STELLAR_ACCOUNT: deployer.secret,
+  STELLAR_ACCOUNT: feePayer.secret(),
 };
 
 function runExtend(label, extraArgs) {
