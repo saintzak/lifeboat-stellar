@@ -7,7 +7,7 @@ use p256::ecdsa::{signature::Signer, Signature as P256Sig, SigningKey};
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 use soroban_sdk::{
-    auth::{Context, ContractContext, CustomAccountInterface},
+    auth::{Context, ContractContext, CreateContractHostFnContext, CustomAccountInterface},
     crypto::Hash,
     symbol_short,
     testutils::{Address as _, EnvTestConfig, Ledger},
@@ -18,7 +18,7 @@ use soroban_sdk::{
         SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials, VecM,
         WriteXdr,
     },
-    Address, Bytes, BytesN, Env, IntoVal, Symbol, Val, Vec as SorobanVec,
+    Address, Bytes, BytesN, ContractExecutable, Env, IntoVal, Symbol, Val, Vec as SorobanVec,
 };
 #[allow(deprecated)]
 use soroban_sdk::TryFromValForCheckAuthPayload;
@@ -549,9 +549,95 @@ fn rejects_bad_webauthn_challenge_missing_up_flag_batched_self_calls_and_forbidd
     assert_eq!(call_check_auth(&h, h.noble_payload, dual, policy_ctx), Ok(()));
 }
 
+#[test]
+fn foreign_contract_create_host_fn_cooldown_boundary_and_wrong_passkey_key_enforced() {
+    let h = setup();
+    let recipient = Address::generate(&h.env);
+    let foreign_contract = Address::generate(&h.env);
+    let pk_only = LifeboatSignature {
+        passkey: PasskeyAuth::WebAuthn(sign_webauthn(&h.env, &h.sk, &h.noble_payload)),
+        pq: PqAuth::None,
+    };
+
+    // 1. Foreign contract calling transfer(...) cannot masquerade as spend_token Tier-1 spend
+    let mut foreign_ctxs = SorobanVec::new(&h.env);
+    foreign_ctxs.push_back(transfer_context(
+        &h.env,
+        &foreign_contract,
+        &h.account_id,
+        &recipient,
+        5_0000000,
+    ));
+    assert_eq!(
+        call_check_auth(&h, h.noble_payload, pk_only.clone(), foreign_ctxs),
+        Err(LifeboatError::QuantumCoSignRequired)
+    );
+
+    // 2. Host CreateContract invocation forces Tier-2 quantum co-sign
+    let mut create_ctxs = SorobanVec::new(&h.env);
+    create_ctxs.push_back(Context::CreateContractHostFn(CreateContractHostFnContext {
+        executable: ContractExecutable::Wasm(BytesN::from_array(&h.env, &[0xabu8; 32])),
+        salt: BytesN::from_array(&h.env, &[0x01u8; 32]),
+    }));
+    assert_eq!(
+        call_check_auth(&h, h.noble_payload, pk_only.clone(), create_ctxs),
+        Err(LifeboatError::QuantumCoSignRequired)
+    );
+
+    // 3. Cooldown exact boundary: rejected at cooldown_until - 1, allowed at cooldown_until
+    let account_client = LifeboatAccountClient::new(&h.env, &h.account_id);
+    let (_sk2, pk2_bytes) = p256_signer(0x22);
+    let replacement = PasskeySigner {
+        pubkey: BytesN::from_array(&h.env, &pk2_bytes),
+        cred_id: Bytes::from_slice(&h.env, b"cred-boundary-02"),
+    };
+    h.env.mock_all_auths();
+    account_client.initiate_recovery(&replacement);
+    let cooldown_until = account_client.cancel_recovery();
+    h.env.set_auths(&[]);
+
+    let pq_only = LifeboatSignature {
+        passkey: PasskeyAuth::None,
+        pq: h.noble_sig.clone(),
+    };
+    let mut init_ctxs = SorobanVec::new(&h.env);
+    init_ctxs.push_back(self_context(&h.env, &h.account_id, "initiate_recovery"));
+
+    h.env.ledger().with_mut(|l| l.timestamp = cooldown_until - 1);
+    assert_eq!(
+        call_check_auth(&h, h.noble_payload, pq_only.clone(), init_ctxs.clone()),
+        Err(LifeboatError::RecoveryInCooldown)
+    );
+
+    h.env.ledger().with_mut(|l| l.timestamp = cooldown_until);
+    assert_eq!(
+        call_check_auth(&h, h.noble_payload, pq_only, init_ctxs),
+        Ok(())
+    );
+
+    // 4. Valid WebAuthn structure signed by wrong P-256 private key traps in secp256r1_verify
+    let (wrong_sk, _) = p256_signer(0x99);
+    let wrong_sig = LifeboatSignature {
+        passkey: PasskeyAuth::WebAuthn(sign_webauthn(&h.env, &wrong_sk, &h.noble_payload)),
+        pq: PqAuth::None,
+    };
+    let mut spend_ctxs = SorobanVec::new(&h.env);
+    spend_ctxs.push_back(transfer_context(
+        &h.env,
+        &h.token_id,
+        &h.account_id,
+        &recipient,
+        5_0000000,
+    ));
+    let trap_check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        call_check_auth(&h, h.noble_payload, wrong_sig, spend_ctxs)
+    }));
+    assert!(trap_check.is_err());
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 24,
+        cases: 256,
         failure_persistence: None,
         .. ProptestConfig::default()
     })]
@@ -570,6 +656,7 @@ proptest! {
 
         let mut stored_window_start = 1_797_000_000u64;
         let mut stored_spent = 0i128;
+        let mut accepted_spends: Vec<(u64, i128)> = Vec::new();
 
         for (amount, dt) in ops {
             h.env.ledger().with_mut(|l| l.timestamp += dt);
@@ -587,10 +674,19 @@ proptest! {
                 prop_assert_eq!(res, Ok(()));
                 stored_window_start = eff_start;
                 stored_spent = eff_spent + amount;
+                accepted_spends.push((now, amount));
             } else {
                 prop_assert_eq!(res, Err(LifeboatError::QuantumCoSignRequired));
             }
             prop_assert!(stored_spent <= DAILY_LIMIT);
+
+            // Fixed-window bound: across any 24h interval [now - WINDOW_SECS, now], total Tier-1 spend <= 2x daily_limit.
+            let sliding_sum: i128 = accepted_spends
+                .iter()
+                .filter(|(ts, _)| *ts >= now.saturating_sub(WINDOW_SECS) && *ts <= now)
+                .map(|(_, a)| *a)
+                .sum();
+            prop_assert!(sliding_sum <= DAILY_LIMIT * 2);
 
             let expected_view_spent = if now >= stored_window_start + WINDOW_SECS {
                 0
