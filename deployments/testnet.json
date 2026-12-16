@@ -1,0 +1,29 @@
+{
+  "network": "testnet",
+  "networkPassphrase": "Test SDF Network ; September 2015",
+  "rpcUrl": "https://soroban-testnet.stellar.org",
+  "deployedAt": "2026-12-16T10:09:33.889Z",
+  "deployerPublicKey": "GCAUM6L6LFLL53EF26VV3NPXY32P56PAF3HMRHFBJW3TEZSMVF3IMVQU",
+  "nativeXlmSacId": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+  "contracts": {
+    "mldsaVerifier": {
+      "contractId": "CCVKR3YGPUOYN4TJZA4TXJGRU3MZFFDHVE6FWQP65RGVTLFGZ6MDHRWX",
+      "wasmHash": "b900e4105b4757a26a5649d1969aa51c4867d0ab8bff818bdcb1e8e5cd9fd066",
+      "wasmBytes": 1393,
+      "uploadTx": "3d27baba829d9d32b81a8508fd989be57088b87c89bee62fea78925e8f4a9476",
+      "deployTx": "12a84b59aa406546c3389927cc3ef4fb9d9fa52c45c11ef4195707fcc8f0bcf6"
+    },
+    "lifeboatAccountWasm": {
+      "wasmHash": "e9a003d6959b7ce1131dfe533a48438bd8edeef856841a284d62a604bbc528e0",
+      "wasmBytes": 19017,
+      "uploadTx": "48c7411b198922a6d5afca147950a9fd8af2b503b8c1de4b5cbe4c560c277eda"
+    },
+    "lifeboatFactory": {
+      "contractId": "CASCLGNUTKCE5LOKSR4NSF3EVDRBS3POTYEGNZQAM7VDJT2YK4VRXC34",
+      "wasmHash": "f564dcb2d58b08cf6055231fa5a43d374479b5c220590e8aedb0f4a6fa2eb40e",
+      "wasmBytes": 4650,
+      "uploadTx": "288b919cf68946d378aa41d90978a885fdc6769ec0852476f9f7f20574f0836f",
+      "deployTx": "67745f80f62f524836fe233d83ba23b00f643b550bc104f9295620ebbe612a25"
+    }
+  }
+}

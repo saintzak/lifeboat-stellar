@@ -1,0 +1,215 @@
+{
+  "network": "testnet",
+  "verifiedAt": "2026-12-16T10:18:34.945Z",
+  "contracts": {
+    "mldsaVerifier": {
+      "contractId": "CCVKR3YGPUOYN4TJZA4TXJGRU3MZFFDHVE6FWQP65RGVTLFGZ6MDHRWX",
+      "wasmHash": "b900e4105b4757a26a5649d1969aa51c4867d0ab8bff818bdcb1e8e5cd9fd066",
+      "wasmBytes": 1393,
+      "uploadTx": "3d27baba829d9d32b81a8508fd989be57088b87c89bee62fea78925e8f4a9476",
+      "deployTx": "12a84b59aa406546c3389927cc3ef4fb9d9fa52c45c11ef4195707fcc8f0bcf6"
+    },
+    "lifeboatAccountWasm": {
+      "wasmHash": "e9a003d6959b7ce1131dfe533a48438bd8edeef856841a284d62a604bbc528e0",
+      "wasmBytes": 19017,
+      "uploadTx": "48c7411b198922a6d5afca147950a9fd8af2b503b8c1de4b5cbe4c560c277eda"
+    },
+    "lifeboatFactory": {
+      "contractId": "CASCLGNUTKCE5LOKSR4NSF3EVDRBS3POTYEGNZQAM7VDJT2YK4VRXC34",
+      "wasmHash": "f564dcb2d58b08cf6055231fa5a43d374479b5c220590e8aedb0f4a6fa2eb40e",
+      "wasmBytes": 4650,
+      "uploadTx": "288b919cf68946d378aa41d90978a885fdc6769ec0852476f9f7f20574f0836f",
+      "deployTx": "67745f80f62f524836fe233d83ba23b00f643b550bc104f9295620ebbe612a25"
+    }
+  },
+  "showcasePrimaryVault": {
+    "address": "CAFYVW3HOSFDA627CAB3I5N2DEJNYW4SHKLO25IV46235GVGHR6K4LGA",
+    "balanceXlm": "2455",
+    "dailyLimitXlm": "100",
+    "spentTodayXlm": "45",
+    "remainingAllowanceXlm": "55",
+    "recoveryDelaySecs": 90,
+    "guardianCooldownSecs": 300,
+    "pqTier": 65
+  },
+  "showcaseRecoveryVault": {
+    "address": "CASCDTH7UDJJ6E2SC3DSUPOWO5Y53G5A6GJMDSLEWDSFDWWDOWH5L26C",
+    "balanceXlm": "480",
+    "recoveryDelaySecs": 15,
+    "guardianCooldownSecs": 15,
+    "pqTier": 65
+  },
+  "recipientPublicKey": "GCSQ4XEHFUI72RHSRIK3TMRJSB3LJNC2S24EFSDORKJHFCKK7ARGMJ5E",
+  "proofs": [
+    {
+      "step": 1,
+      "vaultGroup": "verifier",
+      "label": "Standalone ML-DSA-65 Verifier",
+      "category": "ON_CHAIN_TX",
+      "txHash": "b37c356224672ecc303fb6c1b4896bdeade3545e2d6e86682d35a9189f04e4f2",
+      "ledger": 6278507,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/b37c356224672ecc303fb6c1b4896bdeade3545e2d6e86682d35a9189f04e4f2",
+      "summary": "Verified 3,309-byte FIPS 204 signature in Protocol 30 host"
+    },
+    {
+      "step": 2,
+      "vaultGroup": "primary",
+      "vaultAddress": "CAFYVW3HOSFDA627CAB3I5N2DEJNYW4SHKLO25IV46235GVGHR6K4LGA",
+      "label": "Deploy Primary Vault (Factory)",
+      "category": "ON_CHAIN_TX",
+      "txHash": "9ab3dfebdb09f9ae585ede10e12e37b33cce4224a53f3c45dc16f670886e5f39",
+      "ledger": 6278508,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/9ab3dfebdb09f9ae585ede10e12e37b33cce4224a53f3c45dc16f670886e5f39",
+      "summary": "100 XLM/24h passkey limit, 90s recovery delay, 300s guardian cooldown"
+    },
+    {
+      "step": 3,
+      "vaultGroup": "primary",
+      "vaultAddress": "CAFYVW3HOSFDA627CAB3I5N2DEJNYW4SHKLO25IV46235GVGHR6K4LGA",
+      "label": "Fund Primary Vault (5,000 XLM)",
+      "category": "ON_CHAIN_TX",
+      "txHash": "ac0a49ba2d92df5cb3837f17fa39e38d5a13ee3950a3ff6a1cbb4fbc48f0a32a",
+      "ledger": 6278509,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/ac0a49ba2d92df5cb3837f17fa39e38d5a13ee3950a3ff6a1cbb4fbc48f0a32a",
+      "summary": "Transferred 5,000 XLM into smart account via Native SAC"
+    },
+    {
+      "step": 4,
+      "vaultGroup": "primary",
+      "vaultAddress": "CAFYVW3HOSFDA627CAB3I5N2DEJNYW4SHKLO25IV46235GVGHR6K4LGA",
+      "label": "Tier-1 Operational Transfer (45 XLM, Passkey Only)",
+      "category": "ON_CHAIN_TX",
+      "txHash": "0121bd73709603fa7ca339b819f880887d858c6dd2816bef2377adc70de533db",
+      "ledger": 6278510,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/0121bd73709603fa7ca339b819f880887d858c6dd2816bef2377adc70de533db",
+      "summary": "secp256r1 WebAuthn verified; remaining allowance 55 / 100 XLM"
+    },
+    {
+      "step": 5,
+      "vaultGroup": "primary",
+      "vaultAddress": "CAFYVW3HOSFDA627CAB3I5N2DEJNYW4SHKLO25IV46235GVGHR6K4LGA",
+      "label": "Policy Guard: 2,500 XLM Passkey-Only Rejected On-Chain",
+      "category": "POLICY_BLOCK",
+      "txHash": "6f578be999a45b463d5da78eef0003f3d5d02817ab1fe92ced5371ed8b250fae",
+      "ledger": 6278512,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/6f578be999a45b463d5da78eef0003f3d5d02817ab1fe92ced5371ed8b250fae",
+      "errorCode": 7,
+      "errorName": "QuantumCoSignRequired",
+      "summary": "On-chain FAILED tx rejected by __check_auth (#7 QuantumCoSignRequired)"
+    },
+    {
+      "step": 6,
+      "vaultGroup": "primary",
+      "vaultAddress": "CAFYVW3HOSFDA627CAB3I5N2DEJNYW4SHKLO25IV46235GVGHR6K4LGA",
+      "label": "Policy Guard: Token approve() Bypass Blocked On-Chain",
+      "category": "POLICY_BLOCK",
+      "txHash": "fb82bbd7b95f24bc016d1c431fd3c0a00e50df06b501e2f1c15a1b46ba3ce6d8",
+      "ledger": 6278514,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/fb82bbd7b95f24bc016d1c431fd3c0a00e50df06b501e2f1c15a1b46ba3ce6d8",
+      "errorCode": 7,
+      "errorName": "QuantumCoSignRequired",
+      "summary": "On-chain FAILED tx proved approve() requires ML-DSA-65 co-sign"
+    },
+    {
+      "step": 7,
+      "vaultGroup": "primary",
+      "vaultAddress": "CAFYVW3HOSFDA627CAB3I5N2DEJNYW4SHKLO25IV46235GVGHR6K4LGA",
+      "label": "Tier-2 Treasury Transfer (2,500 XLM, Passkey + ML-DSA-65)",
+      "category": "ON_CHAIN_TX",
+      "txHash": "5c702f3a4a9190ab4de993b332cbb5e3f1230a5256e98469d315c546859bdeed",
+      "ledger": 6278515,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/5c702f3a4a9190ab4de993b332cbb5e3f1230a5256e98469d315c546859bdeed",
+      "summary": "Verified secp256r1 (64 B) + ML-DSA-65 (3,309 B); Tier-1 allowance preserved at 55 XLM"
+    },
+    {
+      "step": 8,
+      "vaultGroup": "primary",
+      "vaultAddress": "CAFYVW3HOSFDA627CAB3I5N2DEJNYW4SHKLO25IV46235GVGHR6K4LGA",
+      "label": "Emergency Recovery Initiated (ML-DSA-65 Only)",
+      "category": "ON_CHAIN_TX",
+      "txHash": "96732cf35c068ef743e164d6aa2f1084cff029f1ed73cf410d17aac4b816e4e4",
+      "ledger": 6278518,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/96732cf35c068ef743e164d6aa2f1084cff029f1ed73cf410d17aac4b816e4e4",
+      "summary": "Quantum key started 90s recovery countdown without passkey"
+    },
+    {
+      "step": 9,
+      "vaultGroup": "primary",
+      "vaultAddress": "CAFYVW3HOSFDA627CAB3I5N2DEJNYW4SHKLO25IV46235GVGHR6K4LGA",
+      "label": "Owner Cancelled Recovery (Passkey Only) + Cooldown Armed",
+      "category": "ON_CHAIN_TX",
+      "txHash": "f9d5e069a66ea46a067b08de6801875cfacf805d68724efc389d77b02eba98d9",
+      "ledger": 6278519,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/f9d5e069a66ea46a067b08de6801875cfacf805d68724efc389d77b02eba98d9",
+      "summary": "Cancelled pending swap and locked recovery for 300s guardian cooldown"
+    },
+    {
+      "step": 10,
+      "vaultGroup": "primary",
+      "vaultAddress": "CAFYVW3HOSFDA627CAB3I5N2DEJNYW4SHKLO25IV46235GVGHR6K4LGA",
+      "label": "Cooldown Guard: Immediate PQ Re-Attack Blocked On-Chain",
+      "category": "POLICY_BLOCK",
+      "txHash": "7a5353678f8ad32c6b3ec9f1dc07a002b7a4b82b573f291c93f39c3f202ee6bc",
+      "ledger": 6278521,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/7a5353678f8ad32c6b3ec9f1dc07a002b7a4b82b573f291c93f39c3f202ee6bc",
+      "errorCode": 15,
+      "errorName": "RecoveryInCooldown",
+      "summary": "On-chain FAILED tx rejected by guardian cooldown (#15 RecoveryInCooldown)"
+    },
+    {
+      "step": 11,
+      "vaultGroup": "recovery",
+      "vaultAddress": "CASCDTH7UDJJ6E2SC3DSUPOWO5Y53G5A6GJMDSLEWDSFDWWDOWH5L26C",
+      "label": "Deploy Recovery Demo Vault (15s Timelock)",
+      "category": "ON_CHAIN_TX",
+      "txHash": "22fad674d187bdc71f94c775807059e8380a08b4464a7142cb3a6bc668c4a3de",
+      "ledger": 6278522,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/22fad674d187bdc71f94c775807059e8380a08b4464a7142cb3a6bc668c4a3de",
+      "summary": "Short 15s demo delay configured at deploy so full rotation runs under 30s"
+    },
+    {
+      "step": 12,
+      "vaultGroup": "recovery",
+      "vaultAddress": "CASCDTH7UDJJ6E2SC3DSUPOWO5Y53G5A6GJMDSLEWDSFDWWDOWH5L26C",
+      "label": "Fund Recovery Demo Vault (500 XLM)",
+      "category": "ON_CHAIN_TX",
+      "txHash": "e2c0b28bfa79d0bba252d1a0114cbda5a22f5d2cea0b2cefe7f8f0326d39ce60",
+      "ledger": 6278523,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/e2c0b28bfa79d0bba252d1a0114cbda5a22f5d2cea0b2cefe7f8f0326d39ce60",
+      "summary": "Seeded recovery test vault via Native SAC"
+    },
+    {
+      "step": 13,
+      "vaultGroup": "recovery",
+      "vaultAddress": "CASCDTH7UDJJ6E2SC3DSUPOWO5Y53G5A6GJMDSLEWDSFDWWDOWH5L26C",
+      "label": "Initiate Lost-Device Recovery (ML-DSA-65 Only)",
+      "category": "ON_CHAIN_TX",
+      "txHash": "d50da742b1a18d7e0128ee87773570e3c4b88a6a37e2a9e06494cd5d02ecc680",
+      "ledger": 6278524,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/d50da742b1a18d7e0128ee87773570e3c4b88a6a37e2a9e06494cd5d02ecc680",
+      "summary": "Proposed replacement passkey with ML-DSA-65 signature"
+    },
+    {
+      "step": 14,
+      "vaultGroup": "recovery",
+      "vaultAddress": "CASCDTH7UDJJ6E2SC3DSUPOWO5Y53G5A6GJMDSLEWDSFDWWDOWH5L26C",
+      "label": "Finalize Passkey Rotation (Permissionless)",
+      "category": "ON_CHAIN_TX",
+      "txHash": "05026c29ea845256f69c66630a2c7a2e4839ef4ef19929a06815e82ee0d9965b",
+      "ledger": 6278529,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/05026c29ea845256f69c66630a2c7a2e4839ef4ef19929a06815e82ee0d9965b",
+      "summary": "Swapped active passkey after 15s timelock elapsed"
+    },
+    {
+      "step": 15,
+      "vaultGroup": "recovery",
+      "vaultAddress": "CASCDTH7UDJJ6E2SC3DSUPOWO5Y53G5A6GJMDSLEWDSFDWWDOWH5L26C",
+      "label": "Post-Recovery Spend with Replacement Passkey (20 XLM)",
+      "category": "ON_CHAIN_TX",
+      "txHash": "6923cb04a24159ff2857fd7d4880aa9a586e3975b8a61b9b93c667bd62e4aaef",
+      "ledger": 6278530,
+      "explorerUrl": "https://stellar.expert/explorer/testnet/tx/6923cb04a24159ff2857fd7d4880aa9a586e3975b8a61b9b93c667bd62e4aaef",
+      "summary": "Replacement passkey controls recovered vault; previous passkey revoked"
+    }
+  ]
+}

@@ -1,0 +1,169 @@
+import { describe, expect, it } from "vitest";
+import { p256 } from "@noble/curves/nist.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { scValToNative, xdr } from "@stellar/stellar-sdk";
+import {
+  buildRecoveryKitJson,
+  generatePqKeypair,
+  parseRecoveryKitJson,
+  signWithPqKey,
+  verifyPqSignature,
+} from "../src/lib/crypto/pq.ts";
+import {
+  bytesToBase64Url,
+  bytesToHex,
+  createVirtualPasskey,
+  derToCompactLowS,
+  hexToBytes,
+  signChallengeWithVirtualPasskey,
+} from "../src/lib/crypto/webauthn.ts";
+import {
+  extractContractErrorCode,
+  SorobanPolicyError,
+} from "../src/lib/soroban/lifeboatClient.ts";
+import {
+  encodeI128,
+  encodeLifeboatSignature,
+  encodePasskeySigner,
+  encodePqPublicKey,
+  formatByteSize,
+  formatXlm,
+  scvStruct,
+  stroopsToXlm,
+  xlmToStroops,
+} from "../src/lib/soroban/scval.ts";
+
+describe("Lifeboat post-quantum & WebAuthn crypto primitives", () => {
+  it("generates ML-DSA-65 keys, signs 32-byte payload with domain context, and rejects mutations", () => {
+    const seed = new Uint8Array(32).fill(9);
+    const kp = generatePqKeypair(65, seed);
+    expect(kp.publicKey.length).toBe(1952);
+    expect(kp.secretKey.length).toBe(4032);
+
+    const payload = new Uint8Array(32).fill(0x42);
+    const sig = signWithPqKey(payload, kp.secretKey, 65);
+    expect(sig.length).toBe(3309);
+    expect(verifyPqSignature(sig, payload, kp.publicKey, 65)).toBe(true);
+
+    const tampered = new Uint8Array(sig);
+    tampered[0] ^= 0x01;
+    expect(verifyPqSignature(tampered, payload, kp.publicKey, 65)).toBe(false);
+
+    const kitJson = buildRecoveryKitJson("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM", kp);
+    const parsed = parseRecoveryKitJson(kitJson);
+    expect(parsed.tier).toBe(65);
+    expect(parsed.publicKeyHex).toBe(kp.publicKeyHex);
+  });
+
+  it("signs WebAuthn payload with virtual P-256 passkey and verifies low-S ECDSA digest", () => {
+    const seed = new Uint8Array(32).fill(0x13);
+    const id = createVirtualPasskey("Test Key", seed);
+    expect(hexToBytes(id.pubkeyHex).length).toBe(65);
+    expect(id.pubkeyHex.startsWith("04")).toBe(true);
+
+    const payload = new Uint8Array(32).fill(0x7a);
+    const assertion = signChallengeWithVirtualPasskey(payload, id.virtualSecretHex!);
+    expect(assertion.authenticatorData.length).toBe(37);
+    expect(assertion.authenticatorData[32] & 0x01).toBe(1);
+    expect(assertion.signature64.length).toBe(64);
+
+    const cdStr = new TextDecoder().decode(assertion.clientDataJson);
+    expect(cdStr).toContain('"type":"webauthn.get"');
+    expect(cdStr).toContain(`"challenge":"${bytesToBase64Url(payload)}"`);
+
+    const signedMsg = new Uint8Array(
+      assertion.authenticatorData.length + 32,
+    );
+    signedMsg.set(assertion.authenticatorData, 0);
+    signedMsg.set(sha256(assertion.clientDataJson), assertion.authenticatorData.length);
+    const digest = sha256(signedMsg);
+    expect(
+      p256.verify(assertion.signature64, digest, hexToBytes(id.pubkeyHex), { prehash: false }),
+    ).toBe(true);
+  });
+
+  it("normalizes high-S DER ECDSA signatures to canonical low-S 64-byte compact format", () => {
+    const P256_N =
+      0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+    const rBytes = new Uint8Array(32).fill(0x11);
+    // Construct a high-S value (> N/2)
+    const highS = P256_N - 0x123456n;
+    const sHex = highS.toString(16).padStart(64, "0");
+    const sBytes = hexToBytes(sHex);
+
+    // DER SEQUENCE { INTEGER 0x00+r (if MSB set) / r, INTEGER 0x00+s }
+    const sWithPad = sBytes[0] & 0x80 ? new Uint8Array([0x00, ...sBytes]) : sBytes;
+    const bodyLen = 2 + rBytes.length + 2 + sWithPad.length;
+    const der = new Uint8Array([
+      0x30,
+      bodyLen,
+      0x02,
+      rBytes.length,
+      ...rBytes,
+      0x02,
+      sWithPad.length,
+      ...sWithPad,
+    ]);
+
+    const compact = derToCompactLowS(der);
+    expect(compact.length).toBe(64);
+    expect(bytesToHex(compact.slice(0, 32))).toBe(bytesToHex(rBytes));
+    const lowSOut = BigInt("0x" + bytesToHex(compact.slice(32)));
+    expect(lowSOut).toBe(0x123456n);
+  });
+
+  it("encodes Soroban structs sorted lexicographically and LifeboatSignature variants cleanly", () => {
+    const mapped = scvStruct({
+      pubkey: xdr.ScVal.scvU32(2),
+      cred_id: xdr.ScVal.scvU32(1),
+    });
+    const keys = (mapped.value as xdr.ScMapEntry[]).map((e) => String(e.key.value));
+    expect(keys).toEqual(["cred_id", "pubkey"]);
+
+    const id = createVirtualPasskey("X", new Uint8Array(32).fill(5));
+    const passkeySc = encodePasskeySigner(hexToBytes(id.pubkeyHex), hexToBytes(id.credIdHex));
+    expect((passkeySc.value as xdr.ScMapEntry[]).map((e) => String(e.key.value))).toEqual([
+      "cred_id",
+      "pubkey",
+    ]);
+
+    const kp = generatePqKeypair(65, new Uint8Array(32).fill(3));
+    const pqSc = encodePqPublicKey(65, kp.publicKey);
+    expect(scValToNative(pqSc)[0]).toBe("Dsa65");
+
+    const sigSc = encodeLifeboatSignature({
+      pq: { tier: 65, signature: new Uint8Array(3309).fill(1) },
+    });
+    const sigEntries = sigSc.value as xdr.ScMapEntry[];
+    expect(sigEntries.map((e) => String(e.key.value))).toEqual(["passkey", "pq"]);
+    const sigDecoded = scValToNative(sigSc) as { passkey: unknown[]; pq: unknown[] };
+    expect(sigDecoded.passkey[0]).toBe("None");
+    expect(sigDecoded.pq[0]).toBe("Dsa65");
+
+    expect(xlmToStroops("45.5")).toBe(455_000_000n);
+    expect(stroopsToXlm(455_000_000n)).toBe("45.5");
+    expect(formatXlm(24_550_000_000n)).toBe("2,455");
+    expect(formatByteSize(1393)).toBe("1,393 B");
+    expect(formatByteSize(19017)).toBe("18.6 KB");
+    expect(scValToNative(encodeI128(1_000_000_000n))).toBe(1_000_000_000n);
+  });
+
+  it("extracts Soroban contract error code from diagnostic event payload when outer error is Error(Auth, InvalidAction)", () => {
+    const eventLike = [
+      {
+        event: {
+          body: {
+            v0: {
+              topics: [xdr.ScVal.scvSymbol("error")],
+              data: xdr.ScVal.scvVec([xdr.ScVal.scvError(xdr.ScError.sceContract(7))]),
+            },
+          },
+        },
+      },
+    ];
+    expect(extractContractErrorCode(eventLike)).toBe(7);
+    const err = new SorobanPolicyError("HostError: Error(Auth, InvalidAction)", eventLike, true);
+    expect(err.code).toBe(7);
+    expect(err.errorName).toBe("QuantumCoSignRequired");
+  });
+});
