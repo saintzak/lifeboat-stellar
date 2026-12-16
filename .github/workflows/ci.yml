@@ -18,8 +18,15 @@ jobs:
         with:
           targets: wasm32v1-none
       - uses: Swatinem/rust-cache@v2
+      - name: Install Stellar CLI v30.0.1
+        run: |
+          curl -sSL https://github.com/stellar/stellar-cli/releases/download/v30.0.1/stellar-cli-30.0.1-x86_64-unknown-linux-gnu.tar.gz -o stellar-cli.tar.gz
+          tar -xzf stellar-cli.tar.gz
+          sudo mv stellar /usr/local/bin/stellar
+          rm -f stellar-cli.tar.gz
+          stellar --version
       - name: Build release WASM contracts
-        run: cargo build --release --target wasm32v1-none -p mldsa-verifier -p lifeboat-account -p lifeboat-factory
+        run: stellar contract build
       - name: Run Rust workspace tests
         run: cargo test --workspace
 

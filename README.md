@@ -4,6 +4,10 @@
 
 Lifeboat splits custody across two unequal authority compartments separated by a hard on-chain bulkhead inside `CustomAccountInterface::__check_auth`: a **25-bucket rolling daily passkey limit** for mobile/hardware passkeys, and a **dual-key sealed reserve** where transfers to arbitrary addresses, token approvals, and rule changes require both your WebAuthn passkey (`secp256r1`) and an offline `ML-DSA-44/65/87` recovery sheet. Either key alone can stop the bleeding in an emergency (`freeze`, `cancel_lifeboat_change`, or `evacuate` straight to a pre-committed Lifeboat destination), eliminating classic 2-of-2 lockouts.
 
+- **Live HTTPS Console (Stellar Testnet):** [`https://lifeboat-stellar.vercel.app`](https://lifeboat-stellar.vercel.app) *(supports Hardware WebAuthn over HTTPS; append `?preview=mock` for offline inspection)*
+- **1080p Demo Video (`2m 18s`, narrated in the author's voice):** [`lifeboat-demo.mp4` (Release `v2.0.0`)](https://github.com/saintzak/lifeboat-stellar/releases/download/v2.0.0/lifeboat-demo.mp4)
+- **Public Repository:** [`https://github.com/saintzak/lifeboat-stellar`](https://github.com/saintzak/lifeboat-stellar)
+
 ![Lifeboat live Testnet vault overview showing 25-bucket rolling allowance and dual-key bulkhead](./docs/screenshots/vault-overview.png)
 
 ### Verify in 2 Minutes
