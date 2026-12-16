@@ -18,10 +18,10 @@ jobs:
         with:
           targets: wasm32v1-none
       - uses: Swatinem/rust-cache@v2
+      - name: Build release WASM contracts
+        run: cargo build --release --target wasm32v1-none -p mldsa-verifier -p lifeboat-account -p lifeboat-factory
       - name: Run Rust workspace tests
         run: cargo test --workspace
-      - name: Check wasm32v1-none compilation
-        run: cargo check --workspace --target wasm32v1-none
 
   web-app:
     name: TypeScript & Web Console

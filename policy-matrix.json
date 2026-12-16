@@ -1,0 +1,243 @@
+{
+  "version": 2,
+  "authContext": "lifeboat:auth:v2",
+  "errors": [
+    { "code": 1, "name": "InvalidConfig", "summary": "Policy parameter violates minimum safety or bucket-divisibility bounds." },
+    { "code": 2, "name": "InvalidPasskeyFormat", "summary": "Passkey public key must be 65-byte uncompressed SEC-1 (0x04...)." },
+    { "code": 3, "name": "EmptyAuthContexts", "summary": "Soroban __check_auth received an empty context list." },
+    { "code": 4, "name": "BatchedSelfCallForbidden", "summary": "Self-administration calls must run alone without batched contexts." },
+    { "code": 5, "name": "ForbiddenSelfCall", "summary": "Unrecognized or unpermitted self-invocation method." },
+    { "code": 6, "name": "MissingPasskeySig", "summary": "Active WebAuthn passkey signature is required." },
+    { "code": 7, "name": "QuantumCoSignRequired", "summary": "Requires ML-DSA offline quantum key signature." },
+    { "code": 8, "name": "PqTierMismatch", "summary": "ML-DSA signature tier does not match the vault's configured offline key." },
+    { "code": 9, "name": "WebAuthnAuthDataTooShort", "summary": "WebAuthn authenticatorData must be at least 37 bytes." },
+    { "code": 10, "name": "WebAuthnUserNotPresent", "summary": "WebAuthn user-present (UP) flag is not set." },
+    { "code": 11, "name": "WebAuthnUserNotVerified", "summary": "WebAuthn user-verified (UV) flag is required by this vault." },
+    { "code": 12, "name": "WebAuthnRpIdMismatch", "summary": "authenticatorData rpIdHash does not match pinned relying party." },
+    { "code": 13, "name": "WebAuthnChallengeMismatch", "summary": "clientDataJSON prefix or base64url challenge does not bind auth payload." },
+    { "code": 14, "name": "PasskeyCloneSuspected", "summary": "WebAuthn authenticator signCount regressed or stalled." },
+    { "code": 15, "name": "RecoveryAlreadyPending", "summary": "A passkey recovery countdown is already active." },
+    { "code": 16, "name": "NoPendingRecovery", "summary": "No active recovery proposal exists to veto or finalize." },
+    { "code": 17, "name": "RecoveryTimelockActive", "summary": "Recovery timelock countdown has not finished yet." },
+    { "code": 18, "name": "StaleRecoveryKey", "summary": "Offline recovery key was rotated after recovery started." },
+    { "code": 19, "name": "SamePasskeyRecovery", "summary": "Replacement passkey cannot reuse the current passkey." },
+    { "code": 20, "name": "PasskeyFrozen", "summary": "Passkey spending is frozen; include ML-DSA offline key or unfreeze." },
+    { "code": 21, "name": "InvalidLifeboatAddress", "summary": "Lifeboat address cannot point to the vault itself." },
+    { "code": 22, "name": "NoPendingLifeboat", "summary": "No pending lifeboat address change exists." },
+    { "code": 23, "name": "LifeboatTimelockActive", "summary": "Lifeboat address change delay has not expired yet." },
+    { "code": 24, "name": "TooManySweepTokens", "summary": "Sweep list exceeds maximum of 8 unique token contracts." },
+    { "code": 25, "name": "MathOverflow", "summary": "Checked integer overflow in spend or allowance accounting." }
+  ],
+  "rows": [
+    {
+      "id": "transfer_within_allowance",
+      "action": "spend_token.transfer (within rolling cap, unfrozen)",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "OK",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Passkey-only deducts from 25-bucket rolling cap; both keys preserve the daily passkey limit."
+    },
+    {
+      "id": "transfer_over_allowance",
+      "action": "spend_token.transfer (exceeds rolling cap)",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "QuantumCoSignRequired",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Crosses bulkhead into sealed reserve; requires both keys."
+    },
+    {
+      "id": "transfer_while_frozen",
+      "action": "spend_token.transfer (while vault frozen)",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "PasskeyFrozen",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Freeze blocks single-key phone spending while allowing emergency recovery or dual-key move."
+    },
+    {
+      "id": "token_approve",
+      "action": "spend_token.approve (spender allowance bypass)",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "QuantumCoSignRequired",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Non-transfer token call forced to Tier 2."
+    },
+    {
+      "id": "foreign_contract_call",
+      "action": "foreign contract invocation / non-spend token",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "QuantumCoSignRequired",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Prevents DeFi or foreign wrapper contracts draining via passkey."
+    },
+    {
+      "id": "create_contract_host_fn",
+      "action": "CreateContractHostFn / CreateContractWithCtorHostFn",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "QuantumCoSignRequired",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Contract creation host calls always force both keys."
+    },
+    {
+      "id": "freeze",
+      "action": "self.freeze()",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "OK",
+      "offline_only": "OK",
+      "both_keys": "OK",
+      "notes": "One key can freeze passkey spending immediately."
+    },
+    {
+      "id": "unfreeze",
+      "action": "self.unfreeze()",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "QuantumCoSignRequired",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Unfreezing requires both passkey and ML-DSA offline key."
+    },
+    {
+      "id": "evacuate",
+      "action": "self.evacuate() -> lifeboat address",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "OK",
+      "offline_only": "OK",
+      "both_keys": "OK",
+      "notes": "Either key can abandon ship and sweep tokens to the pre-committed Lifeboat address."
+    },
+    {
+      "id": "initiate_recovery",
+      "action": "self.initiate_recovery(new_passkey)",
+      "scope": "check_auth",
+      "none": "QuantumCoSignRequired",
+      "passkey_only": "QuantumCoSignRequired",
+      "offline_only": "OK",
+      "both_keys": "OK",
+      "notes": "ML-DSA offline key initiates timelocked passkey rotation."
+    },
+    {
+      "id": "veto_recovery",
+      "action": "self.veto_recovery()",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "OK",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Active passkey vetoes pending recovery even when vault is frozen."
+    },
+    {
+      "id": "finalize_recovery",
+      "action": "self.finalize_recovery() [direct post-ETA]",
+      "scope": "direct",
+      "none": "OK",
+      "passkey_only": "OK",
+      "offline_only": "OK",
+      "both_keys": "OK",
+      "notes": "Permissionless once ETA passes and pending offline key hash matches current key; preserves vault frozen state and rolling allowance."
+    },
+    {
+      "id": "rotate_passkey",
+      "action": "self.rotate_passkey(new_passkey)",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "QuantumCoSignRequired",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Clears any pending recovery."
+    },
+    {
+      "id": "rotate_offline_key",
+      "action": "self.rotate_offline_key(new_pq_pubkey)",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "QuantumCoSignRequired",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Invalidates stolen offline keys and clears pending recovery."
+    },
+    {
+      "id": "update_policy",
+      "action": "self.update_policy(limit, delays...)",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "QuantumCoSignRequired",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Requires both keys."
+    },
+    {
+      "id": "set_sweep_tokens",
+      "action": "self.set_sweep_tokens(tokens)",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "QuantumCoSignRequired",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Requires both keys (max 8 unique tokens)."
+    },
+    {
+      "id": "propose_lifeboat",
+      "action": "self.propose_lifeboat(new_lifeboat)",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "QuantumCoSignRequired",
+      "offline_only": "MissingPasskeySig",
+      "both_keys": "OK",
+      "notes": "Starts timelock to change the evacuation address."
+    },
+    {
+      "id": "cancel_lifeboat_change",
+      "action": "self.cancel_lifeboat_change()",
+      "scope": "check_auth",
+      "none": "MissingPasskeySig",
+      "passkey_only": "OK",
+      "offline_only": "OK",
+      "both_keys": "OK",
+      "notes": "Either key can abort a pending lifeboat destination change."
+    },
+    {
+      "id": "apply_lifeboat_change",
+      "action": "self.apply_lifeboat_change() [direct post-ETA]",
+      "scope": "direct",
+      "none": "OK",
+      "passkey_only": "OK",
+      "offline_only": "OK",
+      "both_keys": "OK",
+      "notes": "Permissionless once lifeboat_delay_secs elapses."
+    },
+    {
+      "id": "batched_self_call",
+      "action": "self-call combined with another context",
+      "scope": "check_auth",
+      "none": "BatchedSelfCallForbidden",
+      "passkey_only": "BatchedSelfCallForbidden",
+      "offline_only": "BatchedSelfCallForbidden",
+      "both_keys": "BatchedSelfCallForbidden",
+      "notes": "Self-calls cannot share a Soroban authorization batch."
+    },
+    {
+      "id": "unknown_self_call",
+      "action": "unlisted self-contract invocation",
+      "scope": "check_auth",
+      "none": "ForbiddenSelfCall",
+      "passkey_only": "ForbiddenSelfCall",
+      "offline_only": "ForbiddenSelfCall",
+      "both_keys": "ForbiddenSelfCall",
+      "notes": "Strict self-call allowlist."
+    }
+  ]
+}

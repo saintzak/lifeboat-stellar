@@ -7,12 +7,12 @@ import { createRpcServer, ensureFundedTestnetKeypair } from "../src/lib/soroban/
 
 const ROOT = resolve(import.meta.dirname, "..");
 const DEPLOYER_PATH = resolve(ROOT, ".testnet-deployer.json");
-const PROOFS_PATH = resolve(ROOT, "deployments", "testnet-proofs.json");
-// Testnet StateArchival maxEntryTtl is 3,110,400 ledgers (~196 days at ~5.47 s/ledger).
+const PROOFS_PATH = resolve(ROOT, "src", "deployments", "testnet-proofs.json");
+// Testnet StateArchival maxEntryTtl is 3,110,400 ledgers (~180 days at 5.0s target close time).
 const LEDGERS_TO_EXTEND = process.env.LIFEBOAT_TTL_LEDGERS || "3000000";
 
 if (!existsSync(PROOFS_PATH)) {
-  throw new Error("Missing deployments/testnet-proofs.json.");
+  throw new Error("Missing src/deployments/testnet-proofs.json.");
 }
 
 async function resolveFeePayer() {
@@ -62,12 +62,16 @@ const targets = [
   ["lifeboat-account WASM", ["--wasm-hash", proofs.contracts.lifeboatAccountWasm.wasmHash]],
   ["mldsa-verifier contract", ["--contract-id", proofs.contracts.mldsaVerifier.contractId]],
   ["lifeboat-factory contract", ["--contract-id", proofs.contracts.lifeboatFactory.contractId]],
-  ["showcase primary vault", ["--contract-id", proofs.showcasePrimaryVault.address]],
-  ["showcase recovery vault", ["--contract-id", proofs.showcaseRecoveryVault.address]],
+  ["showcase main vault", ["--contract-id", proofs.showcaseVaults.main.address]],
+  ["showcase evacuation vault", ["--contract-id", proofs.showcaseVaults.evacuation.address]],
+  ["showcase recovery vault", ["--contract-id", proofs.showcaseVaults.recovery.address]],
 ];
+
+if (proofs.extraTokenId) {
+  targets.push(["EURC SAC token", ["--contract-id", proofs.extraTokenId]]);
+}
 
 for (const [label, extraArgs] of targets) {
   runExtend(label, extraArgs);
 }
-
-console.log(`ALL_${targets.length}_TTL_EXTENSIONS_VERIFIED`);
+console.log(`TTL_EXTENSION_OK ledgers=${LEDGERS_TO_EXTEND}`);

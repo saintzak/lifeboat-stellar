@@ -1,33 +1,28 @@
+use lifeboat_types::{LifeboatError, PolicyConfigV2, RollingSpendTracker};
 use soroban_sdk::{auth::Context, symbol_short, Address, Env, Symbol, TryFromVal, Vec};
 
-use crate::types::{AccountConfig, LifeboatError, SpendTracker};
+use crate::allowance::{rolling_spent, sync_tracker};
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthRequirement {
-    PasskeyOnly { new_spent_in_window: Option<(u64, i128)> },
-    PqOnlyRecovery,
+    EitherPasskeyOrPq,
+    PasskeyRequired,
+    PqRequired,
     DualPasskeyAndPq,
-}
-
-pub fn effective_tracker(tracker: &SpendTracker, config: &AccountConfig, now: u64) -> SpendTracker {
-    if now >= tracker.window_start.saturating_add(config.window_secs) {
-        SpendTracker {
-            window_start: now,
-            spent_in_window: 0,
-        }
-    } else {
-        tracker.clone()
-    }
+    FrozenRequiresDual,
+    PasskeyWithinAllowance { new_tracker: RollingSpendTracker },
 }
 
 pub fn classify_auth_contexts(
     env: &Env,
     self_addr: &Address,
-    config: &AccountConfig,
-    tracker: &SpendTracker,
-    cooldown_until: u64,
+    policy: &PolicyConfigV2,
+    bucket_secs: u64,
+    tracker: &RollingSpendTracker,
+    frozen: bool,
     now: u64,
     auth_contexts: &Vec<Context>,
+    has_pq_auth: bool,
 ) -> Result<AuthRequirement, LifeboatError> {
     if auth_contexts.is_empty() {
         return Err(LifeboatError::EmptyAuthContexts);
@@ -42,11 +37,10 @@ pub fn classify_auth_contexts(
             Context::Contract(contract_ctx) => {
                 if &contract_ctx.contract == self_addr {
                     self_fn = Some(contract_ctx.fn_name);
-                } else if contract_ctx.contract == config.spend_token
+                } else if contract_ctx.contract == policy.spend_token
                     && contract_ctx.fn_name == symbol_short!("transfer")
                 {
-                    let parsed_amount = extract_self_transfer_amount(env, self_addr, &contract_ctx.args)?;
-                    match parsed_amount {
+                    match extract_self_transfer_amount(env, self_addr, &contract_ctx.args)? {
                         Some(amt) => {
                             tx_spend = tx_spend
                                 .checked_add(amt)
@@ -57,8 +51,7 @@ pub fn classify_auth_contexts(
                         }
                     }
                 } else {
-                    // Any non-transfer call (e.g. token approve, burn, DeFi, or secondary token)
-                    // forces Quantum co-sign so allowance-bypass exploits cannot drain the vault.
+                    // Any token approve(), non-transfer call, foreign contract, or secondary asset requires offline key co-sign.
                     requires_pq = true;
                 }
             }
@@ -72,41 +65,49 @@ pub fn classify_auth_contexts(
         if auth_contexts.len() != 1 {
             return Err(LifeboatError::BatchedSelfCallForbidden);
         }
-        let init_sym = Symbol::new(env, "initiate_recovery");
-        let cancel_sym = Symbol::new(env, "cancel_recovery");
-        let policy_sym = Symbol::new(env, "update_policy");
-        let rotate_sym = Symbol::new(env, "rotate_pq_key");
-
-        if fn_name == init_sym {
-            if now < cooldown_until {
-                return Err(LifeboatError::RecoveryInCooldown);
-            }
-            return Ok(AuthRequirement::PqOnlyRecovery);
+        if fn_name == symbol_short!("freeze")
+            || fn_name == symbol_short!("evacuate")
+            || fn_name == Symbol::new(env, "cancel_lifeboat_change")
+        {
+            return Ok(AuthRequirement::EitherPasskeyOrPq);
         }
-        if fn_name == cancel_sym {
-            return Ok(AuthRequirement::PasskeyOnly {
-                new_spent_in_window: None,
-            });
+        if fn_name == Symbol::new(env, "initiate_recovery") {
+            return Ok(AuthRequirement::PqRequired);
         }
-        if fn_name == policy_sym || fn_name == rotate_sym {
+        if fn_name == Symbol::new(env, "veto_recovery") {
+            return Ok(AuthRequirement::PasskeyRequired);
+        }
+        if fn_name == symbol_short!("unfreeze")
+            || fn_name == Symbol::new(env, "rotate_passkey")
+            || fn_name == Symbol::new(env, "rotate_offline_key")
+            || fn_name == Symbol::new(env, "update_policy")
+            || fn_name == Symbol::new(env, "set_sweep_tokens")
+            || fn_name == Symbol::new(env, "propose_lifeboat")
+        {
             return Ok(AuthRequirement::DualPasskeyAndPq);
         }
         return Err(LifeboatError::ForbiddenSelfCall);
     }
 
-    let active_tracker = effective_tracker(tracker, config, now);
-    let projected = active_tracker
-        .spent_in_window
+    if frozen {
+        return Ok(AuthRequirement::FrozenRequiresDual);
+    }
+
+    let synced = sync_tracker(env, tracker, bucket_secs, now);
+    let spent_before = rolling_spent(&synced)?;
+    let projected = spent_before
         .checked_add(tx_spend)
         .ok_or(LifeboatError::MathOverflow)?;
 
-    if !requires_pq && projected <= config.daily_limit {
-        Ok(AuthRequirement::PasskeyOnly {
-            new_spent_in_window: Some((active_tracker.window_start, projected)),
-        })
-    } else {
-        Ok(AuthRequirement::DualPasskeyAndPq)
+    if !requires_pq && projected <= policy.daily_limit {
+        if has_pq_auth {
+            return Ok(AuthRequirement::DualPasskeyAndPq);
+        }
+        let next = crate::allowance::record_spend(env, &synced, bucket_secs, now, tx_spend)?;
+        return Ok(AuthRequirement::PasskeyWithinAllowance { new_tracker: next });
     }
+
+    Ok(AuthRequirement::DualPasskeyAndPq)
 }
 
 fn extract_self_transfer_amount(

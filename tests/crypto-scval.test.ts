@@ -22,9 +22,11 @@ import {
   SorobanPolicyError,
 } from "../src/lib/soroban/lifeboatClient.ts";
 import {
+  decodeAccountStatusV2,
   encodeI128,
   encodeLifeboatSignature,
-  encodePasskeySigner,
+  encodePasskeySignerV2,
+  encodePolicyConfigV2,
   encodePqPublicKey,
   formatByteSize,
   formatXlm,
@@ -32,6 +34,7 @@ import {
   stroopsToXlm,
   xlmToStroops,
 } from "../src/lib/soroban/scval.ts";
+import { POLICY_ERRORS } from "../src/domain/policy.ts";
 
 describe("Lifeboat post-quantum & WebAuthn crypto primitives", () => {
   it("generates ML-DSA-65 keys, signs 32-byte payload with domain context, and rejects mutations", () => {
@@ -53,6 +56,13 @@ describe("Lifeboat post-quantum & WebAuthn crypto primitives", () => {
     const parsed = parseRecoveryKitJson(kitJson);
     expect(parsed.tier).toBe(65);
     expect(parsed.publicKeyHex).toBe(kp.publicKeyHex);
+
+    const kp87 = generatePqKeypair(87, seed);
+    expect(kp87.publicKey.length).toBe(2592);
+    expect(kp87.secretKey.length).toBe(4896);
+    const sig87 = signWithPqKey(payload, kp87.secretKey, 87);
+    expect(sig87.length).toBe(4627);
+    expect(verifyPqSignature(sig87, payload, kp87.publicKey, 87)).toBe(true);
   });
 
   it("signs WebAuthn payload with virtual P-256 passkey and verifies low-S ECDSA digest", () => {
@@ -121,11 +131,39 @@ describe("Lifeboat post-quantum & WebAuthn crypto primitives", () => {
     expect(keys).toEqual(["cred_id", "pubkey"]);
 
     const id = createVirtualPasskey("X", new Uint8Array(32).fill(5));
-    const passkeySc = encodePasskeySigner(hexToBytes(id.pubkeyHex), hexToBytes(id.credIdHex));
+    const passkeySc = encodePasskeySignerV2({
+      pubkey65: hexToBytes(id.pubkeyHex),
+      credId: hexToBytes(id.credIdHex),
+      signCount: 3,
+      requireUv: true,
+    });
     expect((passkeySc.value as xdr.ScMapEntry[]).map((e) => String(e.key.value))).toEqual([
       "cred_id",
       "pubkey",
+      "require_uv",
+      "rp_id_hash",
+      "sign_count",
     ]);
+
+    const policySc = encodePolicyConfigV2({
+      spendToken: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+      dailyLimitStroops: 100_0000000n,
+      windowSecs: 86_400,
+      recoveryDelaySecs: 60,
+      lifeboatDelaySecs: 60,
+    });
+    expect((policySc.value as xdr.ScMapEntry[]).map((e) => String(e.key.value))).toEqual([
+      "daily_limit",
+      "lifeboat_delay_secs",
+      "recovery_delay_secs",
+      "spend_token",
+      "window_secs",
+    ]);
+
+    const kp87 = generatePqKeypair(87, new Uint8Array(32).fill(7));
+    expect(scValToNative(encodePqPublicKey(87, kp87.publicKey))[0]).toBe("Dsa87");
+    expect(POLICY_ERRORS).toHaveLength(25);
+    expect(typeof decodeAccountStatusV2).toBe("function");
 
     const kp = generatePqKeypair(65, new Uint8Array(32).fill(3));
     const pqSc = encodePqPublicKey(65, kp.publicKey);

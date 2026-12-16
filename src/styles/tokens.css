@@ -1,0 +1,48 @@
+:root {
+  /* Paper Ledger Palette (Operator Surfaces: #/, #/new, #/recover) */
+  --paper: #F4F1E8;
+  --paper-raised: #FBF9F3;
+  --paper-sunk: #EAE4D4;
+  --rule: #DAD3C2;
+  --rule-strong: #A99F88;
+
+  --ink: #13202F;
+  --ink-2: #4B5562;
+  --ink-3: #5B6168;
+
+  --navy: #0D2236;
+  --navy-2: #16324D;
+  --navy-ink: #FBF9F3;
+
+  /* Strict International Orange Seal Token (ONLY offline ML-DSA key authority) */
+  --seal: #FF4F00;
+  --seal-soft: rgba(255, 79, 0, 0.11);
+  --seal-ink: #B23C0A;
+
+  /* Accounting Semantic Inks (never fills on paper) */
+  --posted: #2D6A4F;
+  --refused: #A1231B;
+  --refused-soft: rgba(161, 35, 27, 0.08);
+
+  /* Inspector Palette (Deep Maritime Engine Room: #/inspector ONLY) */
+  --engine-bg: #0D2236;
+  --engine-surface: #132C44;
+  --engine-surface-2: #1A3A57;
+  --engine-rule: #254869;
+  --engine-ink: #F2EFE6;
+  --engine-ink-2: #B6C6D6;
+  --engine-ink-3: #8DA3B8;
+  --engine-posted: #74C69D;
+  --engine-refused: #F28482;
+
+  /* Type Families */
+  --font-serif: "Source Serif 4 Variable", "Source Serif 4", Georgia, serif;
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Radii & Motion */
+  --r-control: 2px;
+  --r-section: 0px;
+  --r-sheet: 6px;
+  --ease-bulkhead: cubic-bezier(0.22, 1, 0.36, 1);
+}

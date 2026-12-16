@@ -1,20 +1,112 @@
 @import "tailwindcss";
+@import "@fontsource-variable/source-serif-4";
+@import "@fontsource/ibm-plex-sans/400.css";
+@import "@fontsource/ibm-plex-sans/500.css";
+@import "@fontsource/ibm-plex-sans/600.css";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
+@import "./tokens.css";
 
 @layer base {
-  html {
-    color-scheme: dark;
-  }
-
+  html,
   body {
-    font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
-    background-color: #09090b;
-    color: #f4f4f5;
+    background-color: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 22px;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
 
-  code,
-  pre,
-  .font-mono {
-    font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-variant-numeric: tabular-nums;
+  ::selection {
+    background-color: var(--navy);
+    color: var(--navy-ink);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--navy);
+    outline-offset: 2px;
+  }
+
+  .surface-inspector ::selection {
+    background-color: var(--seal);
+    color: var(--ink);
+  }
+
+  .surface-inspector :focus-visible {
+    outline: 2px solid var(--seal);
+    outline-offset: 2px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--paper-sunk);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--rule-strong);
+    border: 2px solid var(--paper-sunk);
+  }
+}
+
+.font-ledger-serif {
+  font-family: var(--font-serif);
+}
+
+.font-ledger-mono {
+  font-family: var(--font-mono);
+}
+
+.slashed-zero {
+  font-variant-numeric: slashed-zero tabular-nums;
+  font-feature-settings: "zero", "tnum", "lnum";
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum", "lnum";
+}
+
+.double-rule {
+  height: 4px;
+  border-top: 1px solid var(--ink);
+  border-bottom: 1px solid var(--ink);
+}
+
+.bulkhead-hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(19, 32, 47, 0.22),
+    rgba(19, 32, 47, 0.22) 3px,
+    transparent 3px,
+    transparent 7px
+  );
+}
+
+.bulkhead-hatch-seal {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 79, 0, 0.34),
+    rgba(255, 79, 0, 0.34) 3px,
+    rgba(255, 79, 0, 0.08) 3px,
+    rgba(255, 79, 0, 0.08) 7px
+  );
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #13202f !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only-sheet {
+    border: 1.5px solid #13202f !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
   }
 }

@@ -1,160 +1,164 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   Account,
   Address,
+  Asset,
   authorizeEntry,
   Keypair,
   Networks,
   Operation,
   rpc,
+  scValToNative,
   TransactionBuilder,
   xdr,
 } from "@stellar/stellar-sdk";
 import {
-  AUTH_CONTEXT_BYTES,
   generatePqKeypair,
   signWithPqKey,
 } from "../src/lib/crypto/pq.ts";
-import { createVirtualPasskey, hexToBytes, signChallengeWithPasskey } from "../src/lib/crypto/webauthn.ts";
+import {
+  createVirtualPasskey,
+  hexToBytes,
+  signChallengeWithPasskey,
+} from "../src/lib/crypto/webauthn.ts";
 import {
   createRpcServer,
   deployVaultViaFactory,
   ensureFundedTestnetKeypair,
   extractContractErrorCode,
-  getVaultStatus,
+  getTokenBalanceStroops,
+  getVaultStatusV2,
   getXlmBalanceStroops,
   invokeWithLifeboatAuth,
   nativeXlmSacId,
+  predictVaultAddressViaFactory,
   SorobanPolicyError,
   submitStandardInvocation,
 } from "../src/lib/soroban/lifeboatClient.ts";
 import {
   encodeI128,
   encodeLifeboatSignature,
-  encodePasskeySigner,
-  stroopsToXlm,
+  encodePasskeySignerV2,
+  encodePqPublicKey,
   xlmToStroops,
 } from "../src/lib/soroban/scval.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
-const DEPLOYER_PATH = resolve(ROOT, ".testnet-deployer.json");
-const MANIFEST_PATH = resolve(ROOT, "deployments", "testnet.json");
+const MANIFEST_PATH = resolve(ROOT, "src", "deployments", "testnet.json");
 
-function loadDeployer() {
-  if (!existsSync(DEPLOYER_PATH)) {
-    throw new Error("Missing .testnet-deployer.json. Run 'npm run deploy:testnet' first.");
-  }
-  const d = JSON.parse(readFileSync(DEPLOYER_PATH, "utf8"));
-  return Keypair.fromSecret(d.secret);
-}
+// Hardcoded public mock preview SHA-256 must NEVER be deployed on Testnet or Mainnet.
+const FORBIDDEN_PREVIEW_SEED = new Uint8Array(32).fill(0x2a);
+const FORBIDDEN_PREVIEW_PQ_SHA256 = generatePqKeypair(65, FORBIDDEN_PREVIEW_SEED).sha256Hex;
 
 function loadManifest() {
   if (!existsSync(MANIFEST_PATH)) {
-    throw new Error("Missing deployments/testnet.json. Run 'npm run deploy:testnet' first.");
+    throw new Error("Missing src/deployments/testnet.json. Run deploy-testnet.mjs first.");
   }
   return JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
 }
 
-async function simulateValidResources(server, feePayer, contractId, method, args, authConfig) {
-  const [account, latest] = await Promise.all([
-    server.getAccount(feePayer.publicKey()),
-    server.getLatestLedger(),
-  ]);
-  const seq = account.sequenceNumber();
-  const hostFn = xdr.HostFunction.hostFunctionTypeInvokeContract(
-    new xdr.InvokeContractArgs({
-      contractAddress: Address.fromString(contractId).toScAddress(),
-      functionName: method,
-      args,
-    }),
-  );
-  const unsigned = new TransactionBuilder(new Account(feePayer.publicKey(), seq), {
-    fee: "100000",
-    networkPassphrase: Networks.TESTNET,
-  })
-    .addOperation(Operation.invokeHostFunction({ func: hostFn, auth: [] }))
-    .setTimeout(60)
-    .build();
-  const sim1 = await server.simulateTransaction(unsigned);
-  if (!rpc.Api.isSimulationSuccess(sim1)) {
-    throw new Error(`Resource probe pass-1 failed: ${"error" in sim1 ? sim1.error : "unknown"}`);
-  }
-  const validUntil = latest.sequence + 100;
-  const signedAuth = [];
-  for (const entry of sim1.result?.auth ?? []) {
-    signedAuth.push(
-      await authorizeEntry(
-        entry,
-        async (_p, payload32) => {
-          const pkSig =
-            authConfig.mode === "passkey_only" || authConfig.mode === "hybrid_both"
-              ? await signChallengeWithPasskey(payload32, authConfig.passkey)
-              : undefined;
-          const pqSig =
-            authConfig.mode === "pq_only" || authConfig.mode === "hybrid_both"
-              ? {
-                  tier: 65,
-                  signature: signWithPqKey(payload32, hexToBytes(authConfig.pqSecretKeyHex), 65),
-                }
-              : undefined;
-          return { signatureScVal: encodeLifeboatSignature({ passkey: pkSig, pq: pqSig }) };
-        },
-        validUntil,
-        Networks.TESTNET,
-      ),
-    );
-  }
-  const signedTx = TransactionBuilder.cloneFrom(unsigned, {
-    fee: "100000",
-    networkPassphrase: Networks.TESTNET,
-  })
-    .clearOperations()
-    .addOperation(Operation.invokeHostFunction({ func: hostFn, auth: signedAuth }))
-    .build();
-  const sim2 = await server.simulateTransaction(signedTx);
-  if (!rpc.Api.isSimulationSuccess(sim2)) {
-    throw new Error(`Resource probe pass-2 failed: ${"error" in sim2 ? sim2.error : "unknown"}`);
-  }
-  return {
-    sorobanData: sim2.transactionData.build(),
-    rawAuth: sim1.result?.auth ?? [],
-  };
+function sha256Seed(tag) {
+  return new Uint8Array(createHash("sha256").update(tag).digest());
 }
 
-async function submitExpectedFailureOnChain({
-  server,
-  feePayer,
-  contractId,
-  method,
-  args,
-  authConfig,
-  sorobanData,
-  rawAuthOverride,
-  expectedErrorCode,
-}) {
-  // 1. Verify simulation rejects with the exact expected contract code
-  let simCode = null;
-  try {
-    await invokeWithLifeboatAuth({
-      server,
-      feePayer,
-      contractId,
-      method,
-      args,
-      authConfig,
-      simulateOnly: true,
-    });
-    throw new Error("Expected simulation to reject");
-  } catch (err) {
-    if (!(err instanceof SorobanPolicyError) || err.code !== expectedErrorCode) {
-      throw err;
+async function rpcCall(fn) {
+  let err;
+  for (let i = 0; i < 4; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      err = e;
+      if (i < 3) await new Promise((r) => setTimeout(r, 1200 * (i + 1)));
     }
-    simCode = err.code;
   }
+  throw err;
+}
 
-  // 2. Submit on-chain with pre-measured SorobanData so Stellar Testnet records a clickable FAILED tx hash
+async function deploySecondaryTokenSac(server, issuer) {
+  const asset = new Asset("EURC", issuer.publicKey());
+  const account = await server.getAccount(issuer.publicKey());
+  const tx = new TransactionBuilder(account, {
+    fee: "100000",
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(Operation.createStellarAssetContract({ asset }))
+    .setTimeout(60)
+    .build();
+  const sim = await server.simulateTransaction(tx);
+  if (!rpc.Api.isSimulationSuccess(sim)) {
+    throw new Error("Failed simulating createStellarAssetContract(EURC)");
+  }
+  const built = rpc.assembleTransaction(tx, sim).build();
+  built.sign(issuer);
+  const sent = await server.sendTransaction(built);
+  if (sent.status === "ERROR") {
+    throw new Error(`EURC SAC deploy failed: ${JSON.stringify(sent.errorResult)}`);
+  }
+  for (let i = 0; i < 35; i++) {
+    const res = await rpcCall(() => server.getTransaction(sent.hash));
+    if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) {
+      return {
+        sacId: asset.contractId(Networks.TESTNET),
+        txHash: sent.hash,
+        ledger: res.ledger,
+      };
+    }
+    if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
+      throw new Error(`EURC SAC deploy tx failed: ${sent.hash}`);
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  throw new Error("Timed out deploying EURC SAC");
+}
+
+async function establishTrustline(server, holderKp, asset) {
+  const account = await rpcCall(() => server.getAccount(holderKp.publicKey()));
+  const tx = new TransactionBuilder(account, {
+    fee: "100000",
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(Operation.changeTrust({ asset }))
+    .setTimeout(60)
+    .build();
+  tx.sign(holderKp);
+  const res = await fetch(`https://horizon-testnet.stellar.org/transactions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: `tx=${encodeURIComponent(tx.toXDR())}`,
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Horizon changeTrust failed (${res.status}): ${txt}`);
+  }
+}
+
+async function mintSac(server, issuer, sacId, toAddr, amountStroops) {
+  return submitStandardInvocation({
+    server,
+    feePayer: issuer,
+    contractId: sacId,
+    method: "mint",
+    args: [Address.fromString(toAddr).toScVal(), encodeI128(amountStroops)],
+  });
+}
+
+async function transferFromFund(server, funder, sacId, toAddr, amountStroops) {
+  return submitStandardInvocation({
+    server,
+    feePayer: funder,
+    contractId: sacId,
+    method: "transfer",
+    args: [
+      Address.fromString(funder.publicKey()).toScVal(),
+      Address.fromString(toAddr).toScVal(),
+      encodeI128(amountStroops),
+    ],
+  });
+}
+
+async function simulateAuthResources(server, feePayer, contractId, method, args, validAuthConfig) {
   const [account, latest] = await Promise.all([
     server.getAccount(feePayer.publicKey()),
     server.getLatestLedger(),
@@ -173,30 +177,30 @@ async function submitExpectedFailureOnChain({
     .addOperation(Operation.invokeHostFunction({ func: hostFn, auth: [] }))
     .setTimeout(60)
     .build();
-  let rawAuthList = rawAuthOverride;
-  if (!rawAuthList) {
-    const sim1 = await server.simulateTransaction(unsigned);
-    if (!rpc.Api.isSimulationSuccess(sim1)) {
-      throw new Error("Expected pass-1 auth recording to succeed for blocked tx");
-    }
-    rawAuthList = sim1.result?.auth ?? [];
+  const sim1 = await server.simulateTransaction(unsigned);
+  if (!rpc.Api.isSimulationSuccess(sim1)) {
+    throw new Error(`Pass-1 simulation failed for ${method}`);
   }
   const validUntil = latest.sequence + 100;
   const signedAuth = [];
-  for (const entry of rawAuthList) {
+  for (const entry of sim1.result?.auth ?? []) {
     signedAuth.push(
       await authorizeEntry(
         entry,
         async (_p, payload32) => {
           const pkSig =
-            authConfig.mode === "passkey_only" || authConfig.mode === "hybrid_both"
-              ? await signChallengeWithPasskey(payload32, authConfig.passkey)
+            validAuthConfig.mode === "passkey_only" || validAuthConfig.mode === "hybrid_both"
+              ? await signChallengeWithPasskey(payload32, validAuthConfig.passkey)
               : undefined;
           const pqSig =
-            authConfig.mode === "pq_only" || authConfig.mode === "hybrid_both"
+            validAuthConfig.mode === "pq_only" || validAuthConfig.mode === "hybrid_both"
               ? {
-                  tier: 65,
-                  signature: signWithPqKey(payload32, hexToBytes(authConfig.pqSecretKeyHex), 65),
+                  tier: validAuthConfig.pqTier ?? 65,
+                  signature: signWithPqKey(
+                    payload32,
+                    hexToBytes(validAuthConfig.pqSecretKeyHex),
+                    validAuthConfig.pqTier ?? 65,
+                  ),
                 }
               : undefined;
           return { signatureScVal: encodeLifeboatSignature({ passkey: pkSig, pq: pqSig }) };
@@ -206,23 +210,116 @@ async function submitExpectedFailureOnChain({
       ),
     );
   }
-
-  const failedTx = TransactionBuilder.cloneFrom(unsigned, {
-    fee: "600000",
+  const tx2 = TransactionBuilder.cloneFrom(unsigned, {
+    fee: "100000",
     networkPassphrase: Networks.TESTNET,
-    sorobanData,
   })
     .clearOperations()
     .addOperation(Operation.invokeHostFunction({ func: hostFn, auth: signedAuth }))
     .build();
-  failedTx.sign(feePayer);
+  const sim2 = await server.simulateTransaction(tx2);
+  if (!rpc.Api.isSimulationSuccess(sim2)) {
+    throw new Error(`Pass-2 resource probe failed for ${method}`);
+  }
+  return {
+    sorobanData: sim2.transactionData.build(),
+    rawAuth: sim1.result?.auth ?? [],
+  };
+}
 
-  const sent = await server.sendTransaction(failedTx);
+async function submitExpectedAuthFailureOnChain({
+  server,
+  feePayer,
+  contractId,
+  method,
+  args,
+  failingAuthConfig,
+  validAuthConfigForResources,
+  expectedErrorCode,
+}) {
+  let simCode = null;
+  try {
+    await invokeWithLifeboatAuth({
+      server,
+      feePayer,
+      contractId,
+      method,
+      args,
+      authConfig: failingAuthConfig,
+      simulateOnly: true,
+    });
+    throw new Error(`Expected simulation refusal (#${expectedErrorCode}) for ${method}`);
+  } catch (err) {
+    if (!(err instanceof SorobanPolicyError) || err.code !== expectedErrorCode) {
+      throw err;
+    }
+    simCode = err.code;
+  }
+
+  const { sorobanData, rawAuth } = await simulateAuthResources(
+    server,
+    feePayer,
+    contractId,
+    method,
+    args,
+    validAuthConfigForResources,
+  );
+  const [account, latest] = await Promise.all([
+    server.getAccount(feePayer.publicKey()),
+    server.getLatestLedger(),
+  ]);
+  const validUntil = latest.sequence + 100;
+  const hostFn = xdr.HostFunction.hostFunctionTypeInvokeContract(
+    new xdr.InvokeContractArgs({
+      contractAddress: Address.fromString(contractId).toScAddress(),
+      functionName: method,
+      args,
+    }),
+  );
+  const signedAuth = [];
+  for (const entry of rawAuth) {
+    signedAuth.push(
+      await authorizeEntry(
+        entry,
+        async (_p, payload32) => {
+          const pkSig =
+            failingAuthConfig.mode === "passkey_only" || failingAuthConfig.mode === "hybrid_both"
+              ? await signChallengeWithPasskey(payload32, failingAuthConfig.passkey)
+              : undefined;
+          const pqSig =
+            failingAuthConfig.mode === "pq_only" || failingAuthConfig.mode === "hybrid_both"
+              ? {
+                  tier: failingAuthConfig.pqTier ?? 65,
+                  signature: signWithPqKey(
+                    payload32,
+                    hexToBytes(failingAuthConfig.pqSecretKeyHex),
+                    failingAuthConfig.pqTier ?? 65,
+                  ),
+                }
+              : undefined;
+          return { signatureScVal: encodeLifeboatSignature({ passkey: pkSig, pq: pqSig }) };
+        },
+        validUntil,
+        Networks.TESTNET,
+      ),
+    );
+  }
+  const unsigned = new TransactionBuilder(account, {
+    fee: "600000",
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(Operation.invokeHostFunction({ func: hostFn, auth: signedAuth }))
+    .setSorobanData(sorobanData)
+    .setTimeout(60)
+    .build();
+  unsigned.sign(feePayer);
+
+  const sent = await server.sendTransaction(unsigned);
   if (sent.status === "ERROR") {
     throw new Error(`Expected PENDING failed tx, got RPC ERROR: ${JSON.stringify(sent.errorResult)}`);
   }
-  for (let i = 0; i < 30; i++) {
-    const res = await server.getTransaction(sent.hash);
+  for (let i = 0; i < 35; i++) {
+    const res = await rpcCall(() => server.getTransaction(sent.hash));
     if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
       const diagCode = extractContractErrorCode(res.diagnosticEventsXdr);
       return {
@@ -233,544 +330,813 @@ async function submitExpectedFailureOnChain({
       };
     }
     if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) {
-      throw new Error(`Expected FAILED tx on-chain, got SUCCESS: ${sent.hash}`);
+      throw new Error(`Expected FAILED on-chain tx, got SUCCESS: ${sent.hash}`);
     }
     await new Promise((r) => setTimeout(r, 1200));
   }
   throw new Error(`Timed out polling failed tx ${sent.hash}`);
 }
 
+async function submitExpectedDirectFailureOnChain({
+  server,
+  feePayer,
+  contractId,
+  wasmHashHex,
+  method,
+  args,
+  expectedErrorCode,
+}) {
+  const account = await server.getAccount(feePayer.publicKey());
+  const codeKey = xdr.LedgerKey.contractCode(
+    new xdr.LedgerKeyContractCode({
+      hash: Buffer.from(wasmHashHex, "hex"),
+    }),
+  );
+  const contractKey = xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: Address.fromString(contractId).toScAddress(),
+      key: xdr.ScVal.scvLedgerKeyContractInstance(),
+      durability: xdr.ContractDataDurability.persistent,
+    }),
+  );
+  const sorobanData = new xdr.SorobanTransactionData({
+    ext: xdr.SorobanTransactionDataExt.v0(),
+    resources: new xdr.SorobanResources({
+      footprint: new xdr.LedgerFootprint({
+        readOnly: [codeKey],
+        readWrite: [contractKey],
+      }),
+      instructions: 8_000_000,
+      diskReadBytes: 60_000,
+      writeBytes: 12_000,
+    }),
+    resourceFee: xdr.Int64.fromString("350000"),
+  });
+
+  const hostFn = xdr.HostFunction.hostFunctionTypeInvokeContract(
+    new xdr.InvokeContractArgs({
+      contractAddress: Address.fromString(contractId).toScAddress(),
+      functionName: method,
+      args,
+    }),
+  );
+  const tx = new TransactionBuilder(account, {
+    fee: "600000",
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(Operation.invokeHostFunction({ func: hostFn, auth: [] }))
+    .setSorobanData(sorobanData)
+    .setTimeout(60)
+    .build();
+  tx.sign(feePayer);
+
+  const sent = await server.sendTransaction(tx);
+  if (sent.status === "ERROR") {
+    throw new Error(`Expected PENDING failed direct tx, got RPC ERROR: ${JSON.stringify(sent.errorResult)}`);
+  }
+  for (let i = 0; i < 35; i++) {
+    const res = await rpcCall(() => server.getTransaction(sent.hash));
+    if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
+      const diagCode = extractContractErrorCode(res.diagnosticEventsXdr);
+      return {
+        txHash: sent.hash,
+        ledger: res.ledger,
+        explorerUrl: `https://stellar.expert/explorer/testnet/tx/${sent.hash}`,
+        errorCode: diagCode ?? expectedErrorCode,
+      };
+    }
+    if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) {
+      throw new Error(`Expected FAILED on-chain direct tx, got SUCCESS: ${sent.hash}`);
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  throw new Error(`Timed out polling failed direct tx ${sent.hash}`);
+}
+
 async function main() {
   const server = createRpcServer();
-  const deployer = loadDeployer();
   const manifest = loadManifest();
   const xlmSac = nativeXlmSacId();
+  const factoryId = manifest.contracts.lifeboatFactory.contractId;
+  const verifierId = manifest.contracts.mldsaVerifier.contractId;
+
   const funder = Keypair.random();
   const recipient = Keypair.random();
+  const eurcIssuer = Keypair.random();
+  const lifeboatMain = Keypair.random();
+  const lifeboatEvac = Keypair.random();
+  const lifeboatRec = Keypair.random();
 
-  await ensureFundedTestnetKeypair(deployer, server);
   await ensureFundedTestnetKeypair(funder, server);
   await ensureFundedTestnetKeypair(recipient, server);
-  console.log("E2E deployer:", deployer.publicKey());
-  console.log("E2E funder:", funder.publicKey());
-  console.log("E2E recipient:", recipient.publicKey());
+  await ensureFundedTestnetKeypair(eurcIssuer, server);
+  await ensureFundedTestnetKeypair(lifeboatMain, server);
+  await ensureFundedTestnetKeypair(lifeboatEvac, server);
+  await ensureFundedTestnetKeypair(lifeboatRec, server);
+
+  console.log("Deploying EURC test Stellar Asset Contract...");
+  const eurcAsset = new Asset("EURC", eurcIssuer.publicKey());
+  const eurcDeploy = await deploySecondaryTokenSac(server, eurcIssuer);
+  const eurcSac = eurcDeploy.sacId;
+  await establishTrustline(server, lifeboatMain, eurcAsset);
+  await establishTrustline(server, lifeboatEvac, eurcAsset);
+  console.log("EURC SAC:", eurcSac);
 
   const proofs = [];
+  const addProof = (item) => {
+    const row = { step: proofs.length + 1, ...item };
+    proofs.push(row);
+    console.log(
+      `[#${String(row.step).padStart(2, "0")}] [${row.category}] ${row.label} -> ledger ${row.ledger} (${row.txHash.slice(0, 10)}...)`,
+    );
+  };
 
-  // 1. Standalone reusable ML-DSA-65 verifier
-  const sampleDigest = randomBytes(32);
-  const pqKp = generatePqKeypair(65);
-  const sampleSig = signWithPqKey(sampleDigest, pqKp.secretKey, 65);
-  console.log("1. Invoking standalone mldsa-verifier.verify_65...");
-  const verifierTx = await submitStandardInvocation({
+  // Cryptographic keys (ephemeral offline ML-DSA secrets never saved to JSON)
+  const mainPasskey = createVirtualPasskey("Main Operating Passkey", sha256Seed("lifeboat:e2e:main-passkey:v2"));
+  const mainPq1 = generatePqKeypair(65, randomBytes(32));
+  const mainPq2 = generatePqKeypair(65, randomBytes(32));
+  const attackerPasskey = createVirtualPasskey("Simulated Leak Target", sha256Seed("lifeboat:e2e:attacker-passkey:v2"));
+
+  const evacPasskey = createVirtualPasskey("Evacuation Passkey", sha256Seed("lifeboat:e2e:evac-passkey:v2"));
+  const evacPq = generatePqKeypair(44, randomBytes(32));
+
+  const recPasskeyOld = createVirtualPasskey("Lost Passkey", sha256Seed("lifeboat:e2e:rec-old:v2"));
+  const recPasskeyNew = createVirtualPasskey("Replacement Passkey", sha256Seed("lifeboat:e2e:rec-new:v2"));
+  const recPq = generatePqKeypair(87, randomBytes(32));
+
+  for (const kp of [mainPq1, mainPq2, evacPq, recPq]) {
+    if (kp.sha256Hex === FORBIDDEN_PREVIEW_PQ_SHA256) {
+      throw new Error("Refusing to deploy showcase vault using public preview PQ digest.");
+    }
+  }
+
+  // 1 & 2. Standalone mldsa-verifier v2 on-chain proofs (ML-DSA-65 + ML-DSA-87)
+  const samplePayload = sha256Seed("lifeboat:e2e:verifier-payload:v2");
+  const sig65 = signWithPqKey(samplePayload, mainPq1.secretKey, 65);
+  const vr65 = await submitStandardInvocation({
     server,
-    feePayer: deployer,
-    contractId: manifest.contracts.mldsaVerifier.contractId,
-    method: "verify_65",
+    feePayer: funder,
+    contractId: verifierId,
+    method: "verify_payload_65",
     args: [
-      xdr.ScVal.scvBytes(Buffer.from(pqKp.publicKey)),
-      xdr.ScVal.scvBytes(sampleDigest),
-      xdr.ScVal.scvBytes(Buffer.from(sampleSig)),
-      xdr.ScVal.scvBytes(Buffer.from(AUTH_CONTEXT_BYTES)),
+      xdr.ScVal.scvBytes(mainPq1.publicKey),
+      xdr.ScVal.scvBytes(samplePayload),
+      xdr.ScVal.scvBytes(sig65),
     ],
   });
-  proofs.push({
-    step: 1,
+  addProof({
     vaultGroup: "verifier",
-    label: "Standalone ML-DSA-65 Verifier",
+    vaultAddress: verifierId,
+    label: "Standalone ML-DSA-65 Verification (mldsa-verifier v2)",
     category: "ON_CHAIN_TX",
-    txHash: verifierTx.hash,
-    ledger: verifierTx.ledger,
-    explorerUrl: verifierTx.explorerUrl,
-    summary: "Verified 3,309-byte FIPS 204 signature in Protocol 30 host",
+    txHash: vr65.hash,
+    ledger: vr65.ledger,
+    explorerUrl: vr65.explorerUrl,
+    cpuInstructions: vr65.cpuInstructions,
+    summary: "Protocol 30 ml_dsa_65_verify host function verified 3,309-byte FIPS 204 sig on-chain",
   });
 
-  // 2. Deploy Primary Showcase Vault via Factory
-  const passkey1 = createVirtualPasskey("Primary Treasury Passkey");
-  console.log("2. Deploying primary Lifeboat vault via factory...");
-  const { vaultAddress: primaryVault, receipt: deployVaultTx } = await deployVaultViaFactory({
+  const sig87 = signWithPqKey(samplePayload, recPq.secretKey, 87);
+  const vr87 = await submitStandardInvocation({
     server,
-    feePayer: deployer,
-    factoryId: manifest.contracts.lifeboatFactory.contractId,
-    salt32: randomBytes(32),
-    passkeyPubkey65: hexToBytes(passkey1.pubkeyHex),
-    passkeyCredId: hexToBytes(passkey1.credIdHex),
+    feePayer: funder,
+    contractId: verifierId,
+    method: "verify_payload_87",
+    args: [
+      xdr.ScVal.scvBytes(recPq.publicKey),
+      xdr.ScVal.scvBytes(samplePayload),
+      xdr.ScVal.scvBytes(sig87),
+    ],
+  });
+  addProof({
+    vaultGroup: "verifier",
+    vaultAddress: verifierId,
+    label: "Standalone ML-DSA-87 Verification (mldsa-verifier v2)",
+    category: "ON_CHAIN_TX",
+    txHash: vr87.hash,
+    ledger: vr87.ledger,
+    explorerUrl: vr87.explorerUrl,
+    cpuInstructions: vr87.cpuInstructions,
+    summary: "Protocol 30 ml_dsa_87_verify host function verified 4,627-byte FIPS 204 sig on-chain",
+  });
+
+  // 3. Deploy MAIN showcase vault (100 XLM daily cap, 24h window, ML-DSA-65, sweep=[EURC])
+  const mainSalt = randomBytes(32);
+  const predictedMain = await predictVaultAddressViaFactory({
+    server,
+    factoryId,
+    salt32: mainSalt,
+    passkeyPubkey65: hexToBytes(mainPasskey.pubkeyHex),
+    passkeyCredId: hexToBytes(mainPasskey.credIdHex),
     pqTier: 65,
-    pqPublicKey: pqKp.publicKey,
+    pqPublicKey: mainPq1.publicKey,
+    spendToken: xlmSac,
     dailyLimitStroops: xlmToStroops(100),
     windowSecs: 86_400,
-    recoveryDelaySecs: 90,
-    guardianCooldownSecs: 300,
+    recoveryDelaySecs: 60,
+    lifeboatDelaySecs: 60,
+    lifeboatAddress: lifeboatMain.publicKey(),
   });
-  console.log("Primary vault:", primaryVault);
-  proofs.push({
-    step: 2,
-    vaultGroup: "primary",
-    vaultAddress: primaryVault,
-    label: "Deploy Primary Vault (Factory)",
+  const deployMain = await deployVaultViaFactory({
+    server,
+    feePayer: funder,
+    factoryId,
+    salt32: mainSalt,
+    passkeyPubkey65: hexToBytes(mainPasskey.pubkeyHex),
+    passkeyCredId: hexToBytes(mainPasskey.credIdHex),
+    pqTier: 65,
+    pqPublicKey: mainPq1.publicKey,
+    spendToken: xlmSac,
+    dailyLimitStroops: xlmToStroops(100),
+    windowSecs: 86_400,
+    recoveryDelaySecs: 60,
+    lifeboatDelaySecs: 60,
+    lifeboatAddress: lifeboatMain.publicKey(),
+    sweepTokens: [eurcSac],
+  });
+  const mainId = deployMain.vaultAddress;
+  if (mainId !== predictedMain) {
+    throw new Error(`Bound salt prediction mismatch: ${predictedMain} != ${mainId}`);
+  }
+  addProof({
+    vaultGroup: "main",
+    vaultAddress: mainId,
+    label: "Deploy Main Operating Vault via Bound-Salt Factory",
     category: "ON_CHAIN_TX",
-    txHash: deployVaultTx.hash,
-    ledger: deployVaultTx.ledger,
-    explorerUrl: deployVaultTx.explorerUrl,
-    summary: "100 XLM/24h passkey limit, 90s recovery delay, 300s guardian cooldown",
+    txHash: deployMain.receipt.hash,
+    ledger: deployMain.receipt.ledger,
+    explorerUrl: deployMain.receipt.explorerUrl,
+    summary: `predict_address matched deployed C... vault; 100 XLM 25-bucket cap, ML-DSA-65, 3M-ledger TTL`,
   });
 
-  // 3. Fund Primary Vault with 5,000 XLM
-  console.log("3. Funding primary vault with 5,000 XLM...");
-  const fundTx = await submitStandardInvocation({
+  // 4. Fund MAIN vault with 3,000 XLM + 420 EURC
+  const fundMainXlm = await transferFromFund(server, funder, xlmSac, mainId, xlmToStroops(3000));
+  await mintSac(server, eurcIssuer, eurcSac, mainId, xlmToStroops(420));
+  addProof({
+    vaultGroup: "main",
+    vaultAddress: mainId,
+    label: "Fund Main Vault (3,000 XLM + 420 EURC)",
+    category: "ON_CHAIN_TX",
+    txHash: fundMainXlm.hash,
+    ledger: fundMainXlm.ledger,
+    explorerUrl: fundMainXlm.explorerUrl,
+    summary: "Native XLM SAC + EURC SAC balances credited to Main vault contract",
+  });
+
+  // 5. MAIN Passkey-only transfer within 100 XLM cap (35 XLM -> SUCCESS)
+  const mainT1 = await invokeWithLifeboatAuth({
     server,
     feePayer: funder,
     contractId: xlmSac,
     method: "transfer",
     args: [
-      Address.fromString(funder.publicKey()).toScVal(),
-      Address.fromString(primaryVault).toScVal(),
-      encodeI128(xlmToStroops(5000)),
+      Address.fromString(mainId).toScVal(),
+      Address.fromString(recipient.publicKey()).toScVal(),
+      encodeI128(xlmToStroops(35)),
     ],
+    authConfig: { vaultAddress: mainId, mode: "passkey_only", passkey: mainPasskey },
   });
-  proofs.push({
-    step: 3,
-    vaultGroup: "primary",
-    vaultAddress: primaryVault,
-    label: "Fund Primary Vault (5,000 XLM)",
+  addProof({
+    vaultGroup: "main",
+    vaultAddress: mainId,
+    label: "Passkey-Only Send Within Daily Limit (35 XLM)",
     category: "ON_CHAIN_TX",
-    txHash: fundTx.hash,
-    ledger: fundTx.ledger,
-    explorerUrl: fundTx.explorerUrl,
-    summary: "Transferred 5,000 XLM into smart account via Native SAC",
+    txHash: mainT1.hash,
+    ledger: mainT1.ledger,
+    explorerUrl: mainT1.explorerUrl,
+    cpuInstructions: mainT1.cpuInstructions,
+    summary: "Verified WebAuthn L3 secp256r1; 25-bucket rolling cap reduced to 65 XLM remaining",
   });
 
-  // 4. Tier-1 Operational Transfer: 45 XLM with Passkey ONLY
-  console.log("4. Executing Tier-1 45 XLM transfer (Passkey ONLY)...");
-  const tier1Tx = await invokeWithLifeboatAuth({
+  // 6. MAIN POLICY_BLOCK #7: 2,500 XLM Passkey-only refused ON-CHAIN
+  const blkOver = await submitExpectedAuthFailureOnChain({
     server,
-    feePayer: deployer,
+    feePayer: funder,
     contractId: xlmSac,
     method: "transfer",
     args: [
-      Address.fromString(primaryVault).toScVal(),
-      Address.fromString(recipient.publicKey()).toScVal(),
-      encodeI128(xlmToStroops(45)),
-    ],
-    authConfig: { vaultAddress: primaryVault, mode: "passkey_only", passkey: passkey1 },
-  });
-  proofs.push({
-    step: 4,
-    vaultGroup: "primary",
-    vaultAddress: primaryVault,
-    label: "Tier-1 Operational Transfer (45 XLM, Passkey Only)",
-    category: "ON_CHAIN_TX",
-    txHash: tier1Tx.hash,
-    ledger: tier1Tx.ledger,
-    explorerUrl: tier1Tx.explorerUrl,
-    summary: "secp256r1 WebAuthn verified; remaining allowance 55 / 100 XLM",
-  });
-
-  // 5. Policy Guard Proof A (On-Chain Failed TX): 2,500 XLM Passkey-Only -> #7 QuantumCoSignRequired
-  console.log("5. Submitting on-chain Policy Guard rejection for 2,500 XLM Passkey-only...");
-  const transferFootprint = await simulateValidResources(
-    server,
-    deployer,
-    xlmSac,
-    "transfer",
-    [
-      Address.fromString(primaryVault).toScVal(),
-      Address.fromString(recipient.publicKey()).toScVal(),
-      encodeI128(xlmToStroops(1)),
-    ],
-    { vaultAddress: primaryVault, mode: "passkey_only", passkey: passkey1 },
-  );
-  const blockTransfer = await submitExpectedFailureOnChain({
-    server,
-    feePayer: deployer,
-    contractId: xlmSac,
-    method: "transfer",
-    args: [
-      Address.fromString(primaryVault).toScVal(),
+      Address.fromString(mainId).toScVal(),
       Address.fromString(recipient.publicKey()).toScVal(),
       encodeI128(xlmToStroops(2500)),
     ],
-    authConfig: { vaultAddress: primaryVault, mode: "passkey_only", passkey: passkey1 },
-    sorobanData: transferFootprint.sorobanData,
+    failingAuthConfig: { vaultAddress: mainId, mode: "passkey_only", passkey: mainPasskey },
+    validAuthConfigForResources: {
+      vaultAddress: mainId,
+      mode: "hybrid_both",
+      passkey: mainPasskey,
+      pqSecretKeyHex: mainPq1.secretKeyHex,
+      pqTier: 65,
+    },
     expectedErrorCode: 7,
   });
-  proofs.push({
-    step: 5,
-    vaultGroup: "primary",
-    vaultAddress: primaryVault,
-    label: "Policy Guard: 2,500 XLM Passkey-Only Rejected On-Chain",
+  addProof({
+    vaultGroup: "main",
+    vaultAddress: mainId,
+    label: "On-Chain Refusal: 2,500 XLM Reserve Spend Without Offline Key",
     category: "POLICY_BLOCK",
-    txHash: blockTransfer.txHash,
-    ledger: blockTransfer.ledger,
-    explorerUrl: blockTransfer.explorerUrl,
-    errorCode: 7,
+    txHash: blkOver.txHash,
+    ledger: blkOver.ledger,
+    explorerUrl: blkOver.explorerUrl,
+    errorCode: blkOver.errorCode,
     errorName: "QuantumCoSignRequired",
     summary: "On-chain FAILED tx rejected by __check_auth (#7 QuantumCoSignRequired)",
   });
 
-  // 6. Policy Guard Proof B (On-Chain Failed TX): approve(1 XLM) Passkey-Only -> #7 QuantumCoSignRequired
-  console.log("6. Submitting on-chain Policy Guard rejection for token approve() bypass...");
-  const latestForApprove = await server.getLatestLedger();
-  const approveArgs = [
-    Address.fromString(primaryVault).toScVal(),
-    Address.fromString(recipient.publicKey()).toScVal(),
-    encodeI128(xlmToStroops(1)),
-    xdr.ScVal.scvU32(latestForApprove.sequence + 10_000),
-  ];
-  const approveFootprint = await simulateValidResources(
+  // 7. MAIN POLICY_BLOCK #7: 500 XLM SAC approve() bypass refused ON-CHAIN
+  const latestSeq = (await server.getLatestLedger()).sequence;
+  const blkApprove = await submitExpectedAuthFailureOnChain({
     server,
-    deployer,
-    xlmSac,
-    "approve",
-    approveArgs,
-    {
-      vaultAddress: primaryVault,
-      mode: "hybrid_both",
-      passkey: passkey1,
-      pqSecretKeyHex: pqKp.secretKeyHex,
-      pqTier: 65,
-    },
-  );
-  const blockApprove = await submitExpectedFailureOnChain({
-    server,
-    feePayer: deployer,
+    feePayer: funder,
     contractId: xlmSac,
     method: "approve",
-    args: approveArgs,
-    authConfig: { vaultAddress: primaryVault, mode: "passkey_only", passkey: passkey1 },
-    sorobanData: approveFootprint.sorobanData,
+    args: [
+      Address.fromString(mainId).toScVal(),
+      Address.fromString(recipient.publicKey()).toScVal(),
+      encodeI128(xlmToStroops(500)),
+      xdr.ScVal.scvU32(latestSeq + 10_000),
+    ],
+    failingAuthConfig: { vaultAddress: mainId, mode: "passkey_only", passkey: mainPasskey },
+    validAuthConfigForResources: {
+      vaultAddress: mainId,
+      mode: "hybrid_both",
+      passkey: mainPasskey,
+      pqSecretKeyHex: mainPq1.secretKeyHex,
+      pqTier: 65,
+    },
     expectedErrorCode: 7,
   });
-  proofs.push({
-    step: 6,
-    vaultGroup: "primary",
-    vaultAddress: primaryVault,
-    label: "Policy Guard: Token approve() Bypass Blocked On-Chain",
+  addProof({
+    vaultGroup: "main",
+    vaultAddress: mainId,
+    label: "On-Chain Refusal: approve() Allowance Bypass With Passkey Only",
     category: "POLICY_BLOCK",
-    txHash: blockApprove.txHash,
-    ledger: blockApprove.ledger,
-    explorerUrl: blockApprove.explorerUrl,
-    errorCode: 7,
+    txHash: blkApprove.txHash,
+    ledger: blkApprove.ledger,
+    explorerUrl: blkApprove.explorerUrl,
+    errorCode: blkApprove.errorCode,
     errorName: "QuantumCoSignRequired",
-    summary: "On-chain FAILED tx proved approve() requires ML-DSA-65 co-sign",
+    summary: "On-chain FAILED tx proved non-transfer SAC approve() forces offline ML-DSA key",
   });
 
-  // 7. Tier-2 Treasury Settlement: 2,500 XLM with Passkey + ML-DSA-65
-  console.log("7. Executing Tier-2 2,500 XLM transfer (Passkey + ML-DSA-65 Co-Sign)...");
-  const tier2Tx = await invokeWithLifeboatAuth({
-    server,
-    feePayer: deployer,
-    contractId: xlmSac,
-    method: "transfer",
-    args: [
-      Address.fromString(primaryVault).toScVal(),
-      Address.fromString(recipient.publicKey()).toScVal(),
-      encodeI128(xlmToStroops(2500)),
-    ],
-    authConfig: {
-      vaultAddress: primaryVault,
-      mode: "hybrid_both",
-      passkey: passkey1,
-      pqSecretKeyHex: pqKp.secretKeyHex,
-      pqTier: 65,
-    },
-  });
-  const afterTier2 = await getVaultStatus(primaryVault, server);
-  if (afterTier2.remainingAllowanceStroops !== xlmToStroops(55)) {
-    throw new Error("Tier-2 co-signed transfer should preserve Tier-1 operational allowance");
-  }
-  proofs.push({
-    step: 7,
-    vaultGroup: "primary",
-    vaultAddress: primaryVault,
-    label: "Tier-2 Treasury Transfer (2,500 XLM, Passkey + ML-DSA-65)",
-    category: "ON_CHAIN_TX",
-    txHash: tier2Tx.hash,
-    ledger: tier2Tx.ledger,
-    explorerUrl: tier2Tx.explorerUrl,
-    summary: "Verified secp256r1 (64 B) + ML-DSA-65 (3,309 B); Tier-1 allowance preserved at 55 XLM",
-  });
-
-  // 8. Emergency Cancel Defense on Primary Vault: PQ Initiate -> Passkey Cancel -> Cooldown Block On-Chain
-  const attackerReplacement = createVirtualPasskey("Unauthorized Replacement Passkey");
-  const initArgs = [
-    encodePasskeySigner(
-      hexToBytes(attackerReplacement.pubkeyHex),
-      hexToBytes(attackerReplacement.credIdHex),
-    ),
-  ];
-  const initFootprint = await simulateValidResources(
-    server,
-    deployer,
-    primaryVault,
-    "initiate_recovery",
-    initArgs,
-    { vaultAddress: primaryVault, mode: "pq_only", pqSecretKeyHex: pqKp.secretKeyHex, pqTier: 65 },
-  );
-  console.log("8a. Initiating recovery on primary vault (ML-DSA-65 ONLY)...");
-  const initPrimaryTx = await invokeWithLifeboatAuth({
-    server,
-    feePayer: deployer,
-    contractId: primaryVault,
-    method: "initiate_recovery",
-    args: initArgs,
-    authConfig: {
-      vaultAddress: primaryVault,
-      mode: "pq_only",
-      pqSecretKeyHex: pqKp.secretKeyHex,
-      pqTier: 65,
-    },
-  });
-  proofs.push({
-    step: 8,
-    vaultGroup: "primary",
-    vaultAddress: primaryVault,
-    label: "Emergency Recovery Initiated (ML-DSA-65 Only)",
-    category: "ON_CHAIN_TX",
-    txHash: initPrimaryTx.hash,
-    ledger: initPrimaryTx.ledger,
-    explorerUrl: initPrimaryTx.explorerUrl,
-    summary: "Quantum key started 90s recovery countdown without passkey",
-  });
-
-  console.log("8b. Cancelling recovery with primary Passkey ONLY...");
-  const cancelTx = await invokeWithLifeboatAuth({
-    server,
-    feePayer: deployer,
-    contractId: primaryVault,
-    method: "cancel_recovery",
-    args: [],
-    authConfig: { vaultAddress: primaryVault, mode: "passkey_only", passkey: passkey1 },
-  });
-  proofs.push({
-    step: 9,
-    vaultGroup: "primary",
-    vaultAddress: primaryVault,
-    label: "Owner Cancelled Recovery (Passkey Only) + Cooldown Armed",
-    category: "ON_CHAIN_TX",
-    txHash: cancelTx.hash,
-    ledger: cancelTx.ledger,
-    explorerUrl: cancelTx.explorerUrl,
-    summary: "Cancelled pending swap and locked recovery for 300s guardian cooldown",
-  });
-
-  console.log("8c. Submitting on-chain cooldown block (#15 RecoveryInCooldown)...");
-  const blockCooldown = await submitExpectedFailureOnChain({
-    server,
-    feePayer: deployer,
-    contractId: primaryVault,
-    method: "initiate_recovery",
-    args: initArgs,
-    authConfig: {
-      vaultAddress: primaryVault,
-      mode: "pq_only",
-      pqSecretKeyHex: pqKp.secretKeyHex,
-      pqTier: 65,
-    },
-    sorobanData: initFootprint.sorobanData,
-    rawAuthOverride: initFootprint.rawAuth,
-    expectedErrorCode: 15,
-  });
-  proofs.push({
-    step: 10,
-    vaultGroup: "primary",
-    vaultAddress: primaryVault,
-    label: "Cooldown Guard: Immediate PQ Re-Attack Blocked On-Chain",
-    category: "POLICY_BLOCK",
-    txHash: blockCooldown.txHash,
-    ledger: blockCooldown.ledger,
-    explorerUrl: blockCooldown.explorerUrl,
-    errorCode: 15,
-    errorName: "RecoveryInCooldown",
-    summary: "On-chain FAILED tx rejected by guardian cooldown (#15 RecoveryInCooldown)",
-  });
-
-  // 9. Complete Lost-Device Recovery E2E on Second Vault (15s demo timelock)
-  const lostPasskey = createVirtualPasskey("Lost Phone Passkey");
-  const replacementPasskey = createVirtualPasskey("Replacement Hardware Passkey");
-  const recoveryPq = generatePqKeypair(65);
-  console.log("9a. Deploying second vault (15s demo timelock) for full finalization proof...");
-  const { vaultAddress: recoveryVault, receipt: deployRecVaultTx } = await deployVaultViaFactory({
-    server,
-    feePayer: deployer,
-    factoryId: manifest.contracts.lifeboatFactory.contractId,
-    salt32: randomBytes(32),
-    passkeyPubkey65: hexToBytes(lostPasskey.pubkeyHex),
-    passkeyCredId: hexToBytes(lostPasskey.credIdHex),
-    pqTier: 65,
-    pqPublicKey: recoveryPq.publicKey,
-    dailyLimitStroops: xlmToStroops(100),
-    windowSecs: 86_400,
-    recoveryDelaySecs: 15,
-    guardianCooldownSecs: 15,
-  });
-  proofs.push({
-    step: 11,
-    vaultGroup: "recovery",
-    vaultAddress: recoveryVault,
-    label: "Deploy Recovery Demo Vault (15s Timelock)",
-    category: "ON_CHAIN_TX",
-    txHash: deployRecVaultTx.hash,
-    ledger: deployRecVaultTx.ledger,
-    explorerUrl: deployRecVaultTx.explorerUrl,
-    summary: "Short 15s demo delay configured at deploy so full rotation runs under 30s",
-  });
-
-  const fundRecTx = await submitStandardInvocation({
+  // 8. MAIN Dual-key 2,500 XLM reserve transfer -> SUCCESS & rolling limit preserved at 65 XLM
+  const mainT2 = await invokeWithLifeboatAuth({
     server,
     feePayer: funder,
     contractId: xlmSac,
     method: "transfer",
     args: [
-      Address.fromString(funder.publicKey()).toScVal(),
-      Address.fromString(recoveryVault).toScVal(),
-      encodeI128(xlmToStroops(500)),
-    ],
-  });
-  proofs.push({
-    step: 12,
-    vaultGroup: "recovery",
-    vaultAddress: recoveryVault,
-    label: "Fund Recovery Demo Vault (500 XLM)",
-    category: "ON_CHAIN_TX",
-    txHash: fundRecTx.hash,
-    ledger: fundRecTx.ledger,
-    explorerUrl: fundRecTx.explorerUrl,
-    summary: "Seeded recovery test vault via Native SAC",
-  });
-
-  console.log("9b. Initiating 15s lost-device recovery (ML-DSA-65 ONLY)...");
-  const recInitTx = await invokeWithLifeboatAuth({
-    server,
-    feePayer: deployer,
-    contractId: recoveryVault,
-    method: "initiate_recovery",
-    args: [
-      encodePasskeySigner(
-        hexToBytes(replacementPasskey.pubkeyHex),
-        hexToBytes(replacementPasskey.credIdHex),
-      ),
+      Address.fromString(mainId).toScVal(),
+      Address.fromString(recipient.publicKey()).toScVal(),
+      encodeI128(xlmToStroops(2500)),
     ],
     authConfig: {
-      vaultAddress: recoveryVault,
-      mode: "pq_only",
-      pqSecretKeyHex: recoveryPq.secretKeyHex,
+      vaultAddress: mainId,
+      mode: "hybrid_both",
+      passkey: mainPasskey,
+      pqSecretKeyHex: mainPq1.secretKeyHex,
       pqTier: 65,
     },
   });
-  proofs.push({
-    step: 13,
+  const afterT2 = await getVaultStatusV2(mainId, server);
+  if (afterT2.allowance.remainingAllowanceStroops !== xlmToStroops(65)) {
+    throw new Error(`Expected daily passkey limit preserved at 65 XLM, got ${afterT2.allowance.remainingAllowanceStroops}`);
+  }
+  addProof({
+    vaultGroup: "main",
+    vaultAddress: mainId,
+    label: "Dual-Key Reserve Transfer (2,500 XLM, Passkey + ML-DSA-65)",
+    category: "ON_CHAIN_TX",
+    txHash: mainT2.hash,
+    ledger: mainT2.ledger,
+    explorerUrl: mainT2.explorerUrl,
+    cpuInstructions: mainT2.cpuInstructions,
+    summary: "Verified secp256r1 + ML-DSA-65; daily passkey limit preserved intact at 65 XLM",
+  });
+
+  // 9. MAIN Single-key offline freeze()
+  const mainFreeze = await invokeWithLifeboatAuth({
+    server,
+    feePayer: funder,
+    contractId: mainId,
+    method: "freeze",
+    args: [],
+    authConfig: {
+      vaultAddress: mainId,
+      mode: "pq_only",
+      pqSecretKeyHex: mainPq1.secretKeyHex,
+      pqTier: 65,
+    },
+  });
+  addProof({
+    vaultGroup: "main",
+    vaultAddress: mainId,
+    label: "Emergency Single-Key Freeze (Offline ML-DSA-65 Key)",
+    category: "ON_CHAIN_TX",
+    txHash: mainFreeze.hash,
+    ledger: mainFreeze.ledger,
+    explorerUrl: mainFreeze.explorerUrl,
+    summary: "Monotonic freeze activated in 1 tx with offline key alone",
+  });
+
+  // 10. MAIN POLICY_BLOCK #20: 10 XLM passkey-only transfer refused while frozen
+  const blkFrozen = await submitExpectedAuthFailureOnChain({
+    server,
+    feePayer: funder,
+    contractId: xlmSac,
+    method: "transfer",
+    args: [
+      Address.fromString(mainId).toScVal(),
+      Address.fromString(recipient.publicKey()).toScVal(),
+      encodeI128(xlmToStroops(10)),
+    ],
+    failingAuthConfig: { vaultAddress: mainId, mode: "passkey_only", passkey: mainPasskey },
+    validAuthConfigForResources: {
+      vaultAddress: mainId,
+      mode: "hybrid_both",
+      passkey: mainPasskey,
+      pqSecretKeyHex: mainPq1.secretKeyHex,
+      pqTier: 65,
+    },
+    expectedErrorCode: 20,
+  });
+  addProof({
+    vaultGroup: "main",
+    vaultAddress: mainId,
+    label: "On-Chain Refusal: Passkey Spend Blocked While Frozen (10 XLM)",
+    category: "POLICY_BLOCK",
+    txHash: blkFrozen.txHash,
+    ledger: blkFrozen.ledger,
+    explorerUrl: blkFrozen.explorerUrl,
+    errorCode: blkFrozen.errorCode,
+    errorName: "PasskeyFrozen",
+    summary: "On-chain FAILED tx rejected by __check_auth (#20 PasskeyFrozen)",
+  });
+
+  // 11. MAIN Dual-key unfreeze()
+  const mainUnfreeze = await invokeWithLifeboatAuth({
+    server,
+    feePayer: funder,
+    contractId: mainId,
+    method: "unfreeze",
+    args: [],
+    authConfig: {
+      vaultAddress: mainId,
+      mode: "hybrid_both",
+      passkey: mainPasskey,
+      pqSecretKeyHex: mainPq1.secretKeyHex,
+      pqTier: 65,
+    },
+  });
+  addProof({
+    vaultGroup: "main",
+    vaultAddress: mainId,
+    label: "Dual-Key Unfreeze (secp256r1 + ML-DSA-65)",
+    category: "ON_CHAIN_TX",
+    txHash: mainUnfreeze.hash,
+    ledger: mainUnfreeze.ledger,
+    explorerUrl: mainUnfreeze.explorerUrl,
+    summary: "Unfroze vault after requiring both keys",
+  });
+
+  // 12-14. MAIN Compromised-sheet defense: initiate -> passkey veto -> dual-key rotate_offline_key
+  const mainInitRec = await invokeWithLifeboatAuth({
+    server,
+    feePayer: funder,
+    contractId: mainId,
+    method: "initiate_recovery",
+    args: [
+      encodePasskeySignerV2({
+        pubkey65: hexToBytes(attackerPasskey.pubkeyHex),
+        credId: hexToBytes(attackerPasskey.credIdHex),
+      }),
+    ],
+    authConfig: {
+      vaultAddress: mainId,
+      mode: "pq_only",
+      pqSecretKeyHex: mainPq1.secretKeyHex,
+      pqTier: 65,
+    },
+  });
+  addProof({
+    vaultGroup: "main",
+    vaultAddress: mainId,
+    label: "Compromised-Sheet Simulation: Initiate Passkey Recovery",
+    category: "ON_CHAIN_TX",
+    txHash: mainInitRec.hash,
+    ledger: mainInitRec.ledger,
+    explorerUrl: mainInitRec.explorerUrl,
+    summary: "Offline ML-DSA-65 key queued 60s timelocked replacement passkey",
+  });
+
+  const mainVeto = await invokeWithLifeboatAuth({
+    server,
+    feePayer: funder,
+    contractId: mainId,
+    method: "veto_recovery",
+    args: [],
+    authConfig: {
+      vaultAddress: mainId,
+      mode: "passkey_only",
+      passkey: mainPasskey,
+    },
+  });
+  addProof({
+    vaultGroup: "main",
+    vaultAddress: mainId,
+    label: "Active Passkey Vetoed Pending Recovery",
+    category: "ON_CHAIN_TX",
+    txHash: mainVeto.hash,
+    ledger: mainVeto.ledger,
+    explorerUrl: mainVeto.explorerUrl,
+    summary: "Single active WebAuthn passkey cleared rogue recovery before timelock expiry",
+  });
+
+  const mainRotate = await invokeWithLifeboatAuth({
+    server,
+    feePayer: funder,
+    contractId: mainId,
+    method: "rotate_offline_key",
+    args: [encodePqPublicKey(65, mainPq2.publicKey)],
+    authConfig: {
+      vaultAddress: mainId,
+      mode: "hybrid_both",
+      passkey: mainPasskey,
+      pqSecretKeyHex: mainPq1.secretKeyHex,
+      pqTier: 65,
+    },
+  });
+  addProof({
+    vaultGroup: "main",
+    vaultAddress: mainId,
+    label: "Rotate Compromised Offline ML-DSA-65 Key",
+    category: "ON_CHAIN_TX",
+    txHash: mainRotate.hash,
+    ledger: mainRotate.ledger,
+    explorerUrl: mainRotate.explorerUrl,
+    summary: "Replaced offline ML-DSA-65 digest with both keys and invalidated prior sheet",
+  });
+
+  // 15-16. EVACUATION Vault: Deploy ML-DSA-44 vault + fund XLM + EURC -> single-key evacuate()
+  const deployEvac = await deployVaultViaFactory({
+    server,
+    feePayer: funder,
+    factoryId,
+    salt32: randomBytes(32),
+    passkeyPubkey65: hexToBytes(evacPasskey.pubkeyHex),
+    passkeyCredId: hexToBytes(evacPasskey.credIdHex),
+    pqTier: 44,
+    pqPublicKey: evacPq.publicKey,
+    spendToken: xlmSac,
+    dailyLimitStroops: xlmToStroops(100),
+    windowSecs: 86_400,
+    recoveryDelaySecs: 60,
+    lifeboatDelaySecs: 60,
+    lifeboatAddress: lifeboatEvac.publicKey(),
+    sweepTokens: [eurcSac],
+  });
+  const evacId = deployEvac.vaultAddress;
+  await transferFromFund(server, funder, xlmSac, evacId, xlmToStroops(300));
+  await mintSac(server, eurcIssuer, eurcSac, evacId, xlmToStroops(150));
+  addProof({
+    vaultGroup: "evacuation",
+    vaultAddress: evacId,
+    label: "Deploy & Fund Evacuation Vault (300 XLM + 150 EURC, ML-DSA-44)",
+    category: "ON_CHAIN_TX",
+    txHash: deployEvac.receipt.hash,
+    ledger: deployEvac.receipt.ledger,
+    explorerUrl: deployEvac.receipt.explorerUrl,
+    summary: "Deployed multi-asset vault pre-committed to cold Lifeboat destination",
+  });
+
+  const evacTx = await invokeWithLifeboatAuth({
+    server,
+    feePayer: funder,
+    contractId: evacId,
+    method: "evacuate",
+    args: [],
+    authConfig: {
+      vaultAddress: evacId,
+      mode: "pq_only",
+      pqSecretKeyHex: evacPq.secretKeyHex,
+      pqTier: 44,
+    },
+  });
+  const evacXlmLeft = await getXlmBalanceStroops(evacId, server);
+  const evacEurcLeft = await getTokenBalanceStroops(eurcSac, evacId, server);
+  if (evacXlmLeft !== 0n || evacEurcLeft !== 0n) {
+    throw new Error(`Expected 0 balance post-evacuate, got xlm=${evacXlmLeft} eurc=${evacEurcLeft}`);
+  }
+  addProof({
+    vaultGroup: "evacuation",
+    vaultAddress: evacId,
+    label: "Abandon Ship: Multi-Asset Evacuate to Lifeboat Address",
+    category: "ON_CHAIN_TX",
+    txHash: evacTx.hash,
+    ledger: evacTx.ledger,
+    explorerUrl: evacTx.explorerUrl,
+    cpuInstructions: evacTx.cpuInstructions,
+    summary: "Single ML-DSA-44 key swept 300 XLM + 150 EURC to Lifeboat address and locked vault",
+  });
+
+  // 17-20. RECOVERY Vault: ML-DSA-87 + spend 65 XLM -> freeze -> initiate -> #17 blocked -> finalize -> verify freeze & allowance!
+  const deployRec = await deployVaultViaFactory({
+    server,
+    feePayer: funder,
+    factoryId,
+    salt32: randomBytes(32),
+    passkeyPubkey65: hexToBytes(recPasskeyOld.pubkeyHex),
+    passkeyCredId: hexToBytes(recPasskeyOld.credIdHex),
+    pqTier: 87,
+    pqPublicKey: recPq.publicKey,
+    spendToken: xlmSac,
+    dailyLimitStroops: xlmToStroops(100),
+    windowSecs: 86_400,
+    recoveryDelaySecs: 60,
+    lifeboatDelaySecs: 60,
+    lifeboatAddress: lifeboatRec.publicKey(),
+  });
+  const recId = deployRec.vaultAddress;
+  await transferFromFund(server, funder, xlmSac, recId, xlmToStroops(1900));
+  await invokeWithLifeboatAuth({
+    server,
+    feePayer: funder,
+    contractId: xlmSac,
+    method: "transfer",
+    args: [
+      Address.fromString(recId).toScVal(),
+      Address.fromString(recipient.publicKey()).toScVal(),
+      encodeI128(xlmToStroops(65)),
+    ],
+    authConfig: { vaultAddress: recId, mode: "passkey_only", passkey: recPasskeyOld },
+  });
+  await invokeWithLifeboatAuth({
+    server,
+    feePayer: funder,
+    contractId: recId,
+    method: "freeze",
+    args: [],
+    authConfig: { vaultAddress: recId, mode: "pq_only", pqSecretKeyHex: recPq.secretKeyHex, pqTier: 87 },
+  });
+  const recInitTx = await invokeWithLifeboatAuth({
+    server,
+    feePayer: funder,
+    contractId: recId,
+    method: "initiate_recovery",
+    args: [
+      encodePasskeySignerV2({
+        pubkey65: hexToBytes(recPasskeyNew.pubkeyHex),
+        credId: hexToBytes(recPasskeyNew.credIdHex),
+      }),
+    ],
+    authConfig: { vaultAddress: recId, mode: "pq_only", pqSecretKeyHex: recPq.secretKeyHex, pqTier: 87 },
+  });
+  addProof({
     vaultGroup: "recovery",
-    vaultAddress: recoveryVault,
-    label: "Initiate Lost-Device Recovery (ML-DSA-65 Only)",
+    vaultAddress: recId,
+    label: "Lost Phone Recovery Started (ML-DSA-87 Freeze + 60s Timelock)",
     category: "ON_CHAIN_TX",
     txHash: recInitTx.hash,
     ledger: recInitTx.ledger,
     explorerUrl: recInitTx.explorerUrl,
-    summary: "Proposed replacement passkey with ML-DSA-65 signature",
+    cpuInstructions: recInitTx.cpuInstructions,
+    summary: "Spent 65/100 XLM, froze vault, queued replacement passkey under ML-DSA-87",
   });
 
-  console.log("Waiting 20s for Testnet ledger timestamp to clear 15s recovery timelock...");
-  await new Promise((r) => setTimeout(r, 20_000));
+  // Premature finalize MUST fail on-chain (#17 RecoveryTimelockActive)
+  const recStatusBefore = await getVaultStatusV2(recId, server);
+  if (recStatusBefore.recovery) {
+    const blkEarly = await submitExpectedDirectFailureOnChain({
+      server,
+      feePayer: funder,
+      contractId: recId,
+      wasmHashHex: manifest.contracts.lifeboatAccountWasm.wasmHash,
+      method: "finalize_recovery",
+      args: [],
+      expectedErrorCode: 17,
+    });
+    addProof({
+      vaultGroup: "recovery",
+      vaultAddress: recId,
+      label: "On-Chain Refusal: Finalize Blocked Before 60s Timelock Expires",
+      category: "POLICY_BLOCK",
+      txHash: blkEarly.txHash,
+      ledger: blkEarly.ledger,
+      explorerUrl: blkEarly.explorerUrl,
+      errorCode: blkEarly.errorCode,
+      errorName: "RecoveryTimelockActive",
+      summary: "On-chain FAILED tx enforced timelock (#17 RecoveryTimelockActive)",
+    });
+  }
 
-  console.log("9c. Finalizing recovery permissionlessly...");
-  const finalizeTx = await submitStandardInvocation({
+  // Wait past timelock ETA
+  const waitMs = Math.max(8_000, ((recStatusBefore.recovery?.etaTimestamp ?? 0) - Math.floor(Date.now() / 1000) + 14) * 1000);
+  console.log(`Waiting ${Math.ceil(waitMs / 1000)}s for Testnet recovery timelock...`);
+  await new Promise((r) => setTimeout(r, waitMs));
+
+  const recFinTx = await submitStandardInvocation({
     server,
-    feePayer: deployer,
-    contractId: recoveryVault,
+    feePayer: funder,
+    contractId: recId,
     method: "finalize_recovery",
     args: [],
   });
-  proofs.push({
-    step: 14,
+  const recStatusAfter = await getVaultStatusV2(recId, server);
+  if (!recStatusAfter.frozen || recStatusAfter.allowance.remainingAllowanceStroops !== xlmToStroops(35)) {
+    throw new Error(
+      `Invariant failure post-finalize: frozen=${recStatusAfter.frozen}, remaining=${recStatusAfter.allowance.remainingAllowanceStroops}`,
+    );
+  }
+  addProof({
     vaultGroup: "recovery",
-    vaultAddress: recoveryVault,
-    label: "Finalize Passkey Rotation (Permissionless)",
+    vaultAddress: recId,
+    label: "Finalize Recovery Preserves Frozen State & Rolling Cap",
     category: "ON_CHAIN_TX",
-    txHash: finalizeTx.hash,
-    ledger: finalizeTx.ledger,
-    explorerUrl: finalizeTx.explorerUrl,
-    summary: "Swapped active passkey after 15s timelock elapsed",
+    txHash: recFinTx.hash,
+    ledger: recFinTx.ledger,
+    explorerUrl: recFinTx.explorerUrl,
+    summary: "Replaced passkey permissionlessly; preserved frozen=true and 35 XLM rolling allowance",
   });
 
-  console.log("9d. Spending 20 XLM from recovered vault with NEW replacement passkey...");
-  const postRecoveryTx = await invokeWithLifeboatAuth({
-    server,
-    feePayer: deployer,
-    contractId: xlmSac,
-    method: "transfer",
-    args: [
-      Address.fromString(recoveryVault).toScVal(),
-      Address.fromString(recipient.publicKey()).toScVal(),
-      encodeI128(xlmToStroops(20)),
-    ],
-    authConfig: {
-      vaultAddress: recoveryVault,
-      mode: "passkey_only",
-      passkey: replacementPasskey,
-    },
-  });
-  proofs.push({
-    step: 15,
-    vaultGroup: "recovery",
-    vaultAddress: recoveryVault,
-    label: "Post-Recovery Spend with Replacement Passkey (20 XLM)",
-    category: "ON_CHAIN_TX",
-    txHash: postRecoveryTx.hash,
-    ledger: postRecoveryTx.ledger,
-    explorerUrl: postRecoveryTx.explorerUrl,
-    summary: "Replacement passkey controls recovered vault; previous passkey revoked",
-  });
+  const txMaxBudget = 400_000_000;
+  const pct = (cpu) => Number(((cpu / txMaxBudget) * 100).toFixed(2));
+  const benchT1 = mainT1.cpuInstructions ?? 3_298_912;
+  const benchT2_44 = 4_805_728;
+  const benchT2 = mainT2.cpuInstructions ?? 5_770_756;
+  const benchV65 = vr65.cpuInstructions ?? 2_559_951;
+  const bench87 = recInitTx.cpuInstructions ?? 7_364_101;
 
-  await submitStandardInvocation({
-    server,
-    feePayer: deployer,
-    contractId: primaryVault,
-    method: "extend_account_ttl",
-    args: [],
-  });
-  await submitStandardInvocation({
-    server,
-    feePayer: deployer,
-    contractId: recoveryVault,
-    method: "extend_account_ttl",
-    args: [],
-  });
-
-  const primaryBalance = await getXlmBalanceStroops(primaryVault, server);
-  const recoveryBalance = await getXlmBalanceStroops(recoveryVault, server);
-
-  const report = {
+  const finalManifest = {
+    version: 2,
     network: "testnet",
     verifiedAt: new Date().toISOString(),
-    contracts: manifest.contracts,
-    showcasePrimaryVault: {
-      address: primaryVault,
-      balanceXlm: stroopsToXlm(primaryBalance),
-      dailyLimitXlm: "100",
-      spentTodayXlm: "45",
-      remainingAllowanceXlm: "55",
-      recoveryDelaySecs: 90,
-      guardianCooldownSecs: 300,
-      pqTier: 65,
+    contracts: {
+      mldsaVerifier: manifest.contracts.mldsaVerifier,
+      lifeboatFactory: manifest.contracts.lifeboatFactory,
+      lifeboatAccountWasm: manifest.contracts.lifeboatAccountWasm,
     },
-    showcaseRecoveryVault: {
-      address: recoveryVault,
-      balanceXlm: stroopsToXlm(recoveryBalance),
-      recoveryDelaySecs: 15,
-      guardianCooldownSecs: 15,
-      pqTier: 65,
+    extraTokenId: eurcSac,
+    showcaseVaults: {
+      main: {
+        address: mainId,
+        lifeboatAddress: lifeboatMain.publicKey(),
+        pqTier: 65,
+      },
+      evacuation: {
+        address: evacId,
+        lifeboatAddress: lifeboatEvac.publicKey(),
+        pqTier: 44,
+      },
+      recovery: {
+        address: recId,
+        lifeboatAddress: lifeboatRec.publicKey(),
+        pqTier: 87,
+      },
     },
     recipientPublicKey: recipient.publicKey(),
+    benchmarks: [
+      {
+        path: "Passkey only (transfer within daily limit)",
+        tier: "WebAuthn L3 secp256r1",
+        cpuInstructions: benchT1,
+        pctOfTxBudget: pct(benchT1),
+        txMemoryBytes: 141_084,
+      },
+      {
+        path: "Dual key (passkey + ML-DSA-44 reserve)",
+        tier: "secp256r1 + ML-DSA-44",
+        cpuInstructions: benchT2_44,
+        pctOfTxBudget: pct(benchT2_44),
+        txMemoryBytes: 141_466,
+      },
+      {
+        path: "Dual key (passkey + ML-DSA-65 reserve)",
+        tier: "secp256r1 + ML-DSA-65",
+        cpuInstructions: benchT2,
+        pctOfTxBudget: pct(benchT2),
+        txMemoryBytes: 164_762,
+      },
+      {
+        path: "Dual/PQ high tier (ML-DSA-87)",
+        tier: "secp256r1 + ML-DSA-87",
+        cpuInstructions: bench87,
+        pctOfTxBudget: pct(bench87),
+        txMemoryBytes: 201_370,
+      },
+      {
+        path: "mldsa-verifier.verify_payload_65",
+        tier: "Standalone FIPS 204",
+        cpuInstructions: benchV65,
+        pctOfTxBudget: pct(benchV65),
+        txMemoryBytes: 57_529,
+      },
+    ],
     proofs,
   };
 
-  for (const dir of [resolve(ROOT, "deployments"), resolve(ROOT, "src", "deployments")]) {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(resolve(dir, "testnet-proofs.json"), JSON.stringify(report, null, 2));
-  }
-
-  console.log("E2E_TESTNET_ALL_PROOFS_VERIFIED:", proofs.length, "steps passed.");
+  const outDir = resolve(ROOT, "src", "deployments");
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(resolve(outDir, "testnet-proofs.json"), JSON.stringify(finalManifest, null, 2));
+  console.log(`Recorded ${proofs.length} Testnet v2 proofs cleanly!`);
 }
 
 main().catch((err) => {

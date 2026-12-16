@@ -12,6 +12,8 @@ import {
   TransactionBuilder,
   xdr,
 } from "@stellar/stellar-sdk";
+import { POLICY_ERRORS } from "../../domain/policy.ts";
+import type { VaultStatusV2 } from "../../domain/types.ts";
 import { signWithPqKey, type PqTier } from "../crypto/pq.ts";
 import {
   hexToBytes,
@@ -20,42 +22,20 @@ import {
   type WebAuthnAssertion,
 } from "../crypto/webauthn.ts";
 import {
-  decodeAccountStatus,
-  encodeI128,
+  decodeAccountStatusV2,
   encodeLifeboatSignature,
-  encodePasskeySigner,
+  encodePasskeySignerV2,
+  encodePolicyConfigV2,
   encodePqPublicKey,
-  type AccountStatusView,
 } from "./scval.ts";
 
 export const TESTNET_RPC_URL = "https://soroban-testnet.stellar.org";
 export const FRIENDBOT_URL = "https://friendbot.stellar.org";
 export const READONLY_SOURCE_G = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
-export const LIFEBOAT_ERROR_MAP: Record<number, { name: string; summary: string }> = {
-  1: { name: "InvalidConfig", summary: "Policy config parameter out of valid bounds." },
-  2: { name: "InvalidPasskeyFormat", summary: "Passkey must be 65-byte uncompressed SEC-1." },
-  3: { name: "EmptyAuthContexts", summary: "Authorization context list cannot be empty." },
-  4: { name: "BatchedSelfCallForbidden", summary: "Self-administration calls cannot be batched." },
-  5: { name: "ForbiddenSelfCall", summary: "Unknown self-invocation rejected by vault." },
-  6: { name: "MissingPasskeySig", summary: "Primary WebAuthn Passkey signature is required." },
-  7: {
-    name: "QuantumCoSignRequired",
-    summary: "Daily passkey limit exceeded or privileged call — ML-DSA Quantum Key co-sign required.",
-  },
-  8: { name: "PqTierMismatch", summary: "ML-DSA signature tier does not match vault key tier." },
-  9: { name: "WebAuthnAuthDataTooShort", summary: "authenticatorData must be at least 37 bytes." },
-  10: { name: "WebAuthnUserNotPresent", summary: "WebAuthn UP (user present) flag is missing." },
-  11: { name: "WebAuthnChallengeMismatch", summary: "WebAuthn challenge did not bind auth payload." },
-  12: { name: "RecoveryAlreadyPending", summary: "A quantum recovery countdown is already active." },
-  13: { name: "NoPendingRecovery", summary: "No active pending recovery to cancel or finalize." },
-  14: { name: "RecoveryTimelockActive", summary: "Recovery timelock countdown has not expired yet." },
-  15: {
-    name: "RecoveryInCooldown",
-    summary: "Guardian cooldown active after cancellation — new recovery blocked.",
-  },
-  16: { name: "MathOverflow", summary: "Arithmetic overflow in spend calculation." },
-};
+export const LIFEBOAT_ERROR_MAP: Record<number, { name: string; summary: string }> = Object.fromEntries(
+  POLICY_ERRORS.map((entry) => [entry.code, { name: entry.name, summary: entry.summary }]),
+);
 
 export function extractContractErrorCode(events: unknown): number | null {
   const seen = new Set<object>();
@@ -108,6 +88,8 @@ export interface TxReceipt {
   ledger: number;
   feeChargedStroops: string;
   explorerUrl: string;
+  cpuInstructions?: number;
+  txMemoryBytes?: number;
   returnValue?: unknown;
 }
 
@@ -212,51 +194,9 @@ function buildContractCallTx(params: {
     .build();
 }
 
-async function simulateReadOnly(
-  server: rpc.Server,
-  contractId: string,
-  method: string,
-  args: xdr.ScVal[] = [],
-): Promise<xdr.ScVal> {
-  const tx = buildContractCallTx({
-    sourceAccount: new Account(READONLY_SOURCE_G, "0"),
-    contractId,
-    method,
-    args,
-  });
-  const sim = await withRpcRetry(() => server.simulateTransaction(tx));
-  if (!rpc.Api.isSimulationSuccess(sim) || !sim.result?.retval) {
-    const errText = "error" in sim ? String(sim.error) : "Read-only simulation failed";
-    throw new SorobanPolicyError(errText, "events" in sim ? sim.events : undefined);
-  }
-  return sim.result.retval;
-}
-
-export async function getVaultStatus(
-  contractId: string,
-  server = createRpcServer(),
-): Promise<AccountStatusView> {
-  const retval = await simulateReadOnly(server, contractId, "get_status", []);
-  return decodeAccountStatus(retval);
-}
-
-export async function getXlmBalanceStroops(
-  address: string,
-  server = createRpcServer(),
-): Promise<bigint> {
-  const retval = await simulateReadOnly(server, nativeXlmSacId(), "balance", [
-    Address.fromString(address).toScVal(),
-  ]);
-  return BigInt(scValToNative(retval) as string | number | bigint);
-}
-
-export async function getLatestLedgerInfo(server = createRpcServer()) {
-  return server.getLatestLedger();
-}
-
 async function pollTransaction(server: rpc.Server, hash: string): Promise<TxReceipt> {
-  for (let i = 0; i < 30; i++) {
-    const res = await server.getTransaction(hash);
+  for (let i = 0; i < 40; i++) {
+    const res = await withRpcRetry(() => server.getTransaction(hash));
     if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) {
       return {
         hash,
@@ -274,6 +214,169 @@ async function pollTransaction(server: rpc.Server, hash: string): Promise<TxRece
   throw new Error(`Timed out waiting for transaction ${hash}`);
 }
 
+async function simulateWithAutoRestore(params: {
+  server: rpc.Server;
+  feePayer?: Keypair;
+  buildTx: (account: Account) => ReturnType<typeof buildContractCallTx>;
+}): Promise<{
+  sim: rpc.Api.SimulateTransactionSuccessResponse;
+  tx: ReturnType<typeof buildContractCallTx>;
+}> {
+  const sourceKey = params.feePayer ? params.feePayer.publicKey() : READONLY_SOURCE_G;
+  let account = params.feePayer
+    ? await withRpcRetry(() => params.server.getAccount(sourceKey))
+    : new Account(READONLY_SOURCE_G, "0");
+
+  let tx = params.buildTx(account);
+  let sim = await withRpcRetry(() => params.server.simulateTransaction(tx));
+
+  if (
+    params.feePayer &&
+    rpc.Api.isSimulationRestore(sim)
+  ) {
+    const restoreOp = Operation.restoreFootprint({});
+    const restoreTx = new TransactionBuilder(account, {
+      fee: sim.restorePreamble.minResourceFee,
+      networkPassphrase: Networks.TESTNET,
+    })
+      .addOperation(restoreOp)
+      .setSorobanData(sim.restorePreamble.transactionData.build())
+      .setTimeout(60)
+      .build();
+    restoreTx.sign(params.feePayer);
+    const restoreSent = await params.server.sendTransaction(restoreTx);
+    if (restoreSent.status !== "ERROR") {
+      await pollTransaction(params.server, restoreSent.hash);
+    }
+    account = await withRpcRetry(() => params.server.getAccount(sourceKey));
+    tx = params.buildTx(account);
+    sim = await withRpcRetry(() => params.server.simulateTransaction(tx));
+  }
+
+  if (!rpc.Api.isSimulationSuccess(sim)) {
+    const errText = "error" in sim ? String(sim.error) : "Simulation failed";
+    throw new SorobanPolicyError(errText, "events" in sim ? sim.events : undefined, Boolean(params.feePayer));
+  }
+  return { sim, tx };
+}
+
+function extractSimResources(sim: rpc.Api.SimulateTransactionSuccessResponse): {
+  cpuInstructions?: number;
+  txMemoryBytes?: number;
+} {
+  const rec = sim as unknown as {
+    cost?: { cpuInsns?: string | number; memBytes?: string | number };
+  };
+  let cpuInstructions: number | undefined;
+  let txMemoryBytes: number | undefined;
+  if (rec.cost?.cpuInsns !== undefined) {
+    cpuInstructions = Number(rec.cost.cpuInsns);
+  } else {
+    try {
+      const resObj = sim.transactionData.build().resources as unknown as {
+        instructions?: () => number;
+      };
+      const insns = typeof resObj.instructions === "function" ? resObj.instructions() : undefined;
+      if (insns && insns > 0) cpuInstructions = Number(insns);
+    } catch {
+      // Optional cost metadata absent on older RPC nodes
+    }
+  }
+  if (rec.cost?.memBytes !== undefined) {
+    txMemoryBytes = Number(rec.cost.memBytes);
+  }
+  return { cpuInstructions, txMemoryBytes };
+}
+
+export async function simulateReadOnly(
+  server: rpc.Server,
+  contractId: string,
+  method: string,
+  args: xdr.ScVal[] = [],
+): Promise<xdr.ScVal> {
+  const { sim } = await simulateWithAutoRestore({
+    server,
+    buildTx: (account) =>
+      buildContractCallTx({
+        sourceAccount: account,
+        contractId,
+        method,
+        args,
+      }),
+  });
+  if (!sim.result?.retval) {
+    throw new Error(`Read-only simulation ${method} returned no retval`);
+  }
+  return sim.result.retval;
+}
+
+export async function getVaultStatusV2(
+  contractId: string,
+  server = createRpcServer(),
+): Promise<VaultStatusV2> {
+  const retval = await simulateReadOnly(server, contractId, "get_status", []);
+  return decodeAccountStatusV2(retval);
+}
+
+export async function getTokenBalanceStroops(
+  tokenId: string,
+  address: string,
+  server = createRpcServer(),
+): Promise<bigint> {
+  const retval = await simulateReadOnly(server, tokenId, "balance", [
+    Address.fromString(address).toScVal(),
+  ]);
+  return BigInt(scValToNative(retval) as string | number | bigint);
+}
+
+export async function getXlmBalanceStroops(
+  address: string,
+  server = createRpcServer(),
+): Promise<bigint> {
+  return getTokenBalanceStroops(nativeXlmSacId(), address, server);
+}
+
+export async function getLatestLedgerInfo(server = createRpcServer()) {
+  return server.getLatestLedger();
+}
+
+export async function predictVaultAddressViaFactory(params: {
+  server?: rpc.Server;
+  factoryId: string;
+  salt32: Uint8Array;
+  passkeyPubkey65: Uint8Array;
+  passkeyCredId: Uint8Array;
+  pqTier: PqTier;
+  pqPublicKey: Uint8Array;
+  spendToken: string;
+  dailyLimitStroops: bigint;
+  windowSecs: number;
+  recoveryDelaySecs: number;
+  lifeboatDelaySecs: number;
+  lifeboatAddress: string;
+  requireUv?: boolean;
+}): Promise<string> {
+  const server = params.server ?? createRpcServer();
+  const retval = await simulateReadOnly(server, params.factoryId, "predict_address", [
+    xdr.ScVal.scvBytes(params.salt32 as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0]),
+    encodePasskeySignerV2({
+      pubkey65: params.passkeyPubkey65,
+      credId: params.passkeyCredId,
+      requireUv: params.requireUv ?? true,
+    }),
+    encodePqPublicKey(params.pqTier, params.pqPublicKey),
+    encodePolicyConfigV2({
+      spendToken: params.spendToken,
+      dailyLimitStroops: params.dailyLimitStroops,
+      windowSecs: params.windowSecs,
+      recoveryDelaySecs: params.recoveryDelaySecs,
+      lifeboatDelaySecs: params.lifeboatDelaySecs,
+    }),
+    Address.fromString(params.lifeboatAddress).toScVal(),
+  ]);
+  return String(scValToNative(retval));
+}
+
 export async function submitStandardInvocation(params: {
   server?: rpc.Server;
   feePayer: Keypair;
@@ -282,26 +385,31 @@ export async function submitStandardInvocation(params: {
   args: xdr.ScVal[];
 }): Promise<TxReceipt> {
   const server = params.server ?? createRpcServer();
-  const account = await withRpcRetry(() => server.getAccount(params.feePayer.publicKey()));
-  const rawTx = buildContractCallTx({
-    sourceAccount: account,
-    contractId: params.contractId,
-    method: params.method,
-    args: params.args,
-    fee: "100000",
+  const { sim, tx } = await simulateWithAutoRestore({
+    server,
+    feePayer: params.feePayer,
+    buildTx: (account) =>
+      buildContractCallTx({
+        sourceAccount: account,
+        contractId: params.contractId,
+        method: params.method,
+        args: params.args,
+        fee: "100000",
+      }),
   });
-  const sim = await withRpcRetry(() => server.simulateTransaction(rawTx));
-  if (!rpc.Api.isSimulationSuccess(sim)) {
-    const errText = "error" in sim ? String(sim.error) : "Simulation failed";
-    throw new SorobanPolicyError(errText, "events" in sim ? sim.events : undefined);
-  }
-  const built = rpc.assembleTransaction(rawTx, sim).build();
+  const resources = extractSimResources(sim);
+  const built = rpc.assembleTransaction(tx, sim).build();
   built.sign(params.feePayer);
-  const sent = await server.sendTransaction(built);
+  const sent = await withRpcRetry(() => server.sendTransaction(built));
   if (sent.status === "ERROR") {
     throw new Error(`Send transaction error: ${JSON.stringify(sent.errorResult)}`);
   }
-  return pollTransaction(server, sent.hash);
+  const receipt = await pollTransaction(server, sent.hash);
+  return {
+    ...receipt,
+    feeChargedStroops: sim.minResourceFee,
+    ...resources,
+  };
 }
 
 export interface CustomAuthSigningContext {
@@ -312,11 +420,6 @@ export interface CustomAuthSigningContext {
   pqTier?: PqTier;
 }
 
-/**
- * Executes a two-pass Soroban simulation for custom __check_auth smart accounts:
- * Pass 1 records required auth entries; Pass 2 runs __check_auth with real P-256 + ML-DSA signatures
- * so Soroban accurately meters CPU instructions and storage footprint before submission.
- */
 export async function invokeWithLifeboatAuth(params: {
   server?: rpc.Server;
   feePayer: Keypair;
@@ -327,26 +430,24 @@ export async function invokeWithLifeboatAuth(params: {
   simulateOnly?: boolean;
 }): Promise<TxReceipt> {
   const server = params.server ?? createRpcServer();
-  const [account, latestLedger] = await Promise.all([
-    withRpcRetry(() => server.getAccount(params.feePayer.publicKey())),
+  const [pass1, latestLedger] = await Promise.all([
+    simulateWithAutoRestore({
+      server,
+      feePayer: params.feePayer,
+      buildTx: (account) =>
+        buildContractCallTx({
+          sourceAccount: account,
+          contractId: params.contractId,
+          method: params.method,
+          args: params.args,
+          fee: "100000",
+        }),
+    }),
     withRpcRetry(() => server.getLatestLedger()),
   ]);
 
-  const unsignedTx = buildContractCallTx({
-    sourceAccount: account,
-    contractId: params.contractId,
-    method: params.method,
-    args: params.args,
-    fee: "100000",
-  });
-
-  // Pass 1: recording mode to obtain invocation tree & nonce
-  const sim1 = await withRpcRetry(() => server.simulateTransaction(unsignedTx));
-  if (!rpc.Api.isSimulationSuccess(sim1)) {
-    const errText = "error" in sim1 ? String(sim1.error) : "Pass-1 simulation failed";
-    throw new SorobanPolicyError(errText, "events" in sim1 ? sim1.events : undefined, true);
-  }
-
+  const unsignedTx = pass1.tx;
+  const sim1 = pass1.sim;
   const validUntilLedgerSeq = latestLedger.sequence + 100;
   const rawAuthEntries = sim1.result?.auth ?? [];
   const signedAuthEntries: xdr.SorobanAuthorizationEntry[] = [];
@@ -376,7 +477,7 @@ export async function invokeWithLifeboatAuth(params: {
               params.authConfig.mode === "hybrid_both"
             ) {
               if (!params.authConfig.pqSecretKeyHex) {
-                throw new Error("ML-DSA Quantum Key required for this operation");
+                throw new Error("ML-DSA offline key required for this operation");
               }
               const tier = params.authConfig.pqTier ?? 65;
               const signature = signWithPqKey(
@@ -422,12 +523,12 @@ export async function invokeWithLifeboatAuth(params: {
     )
     .build();
 
-  // Pass 2: real execution of __check_auth (secp256r1_verify + ml_dsa_65_verify)
   const sim2 = await withRpcRetry(() => server.simulateTransaction(signedAuthTx));
   if (!rpc.Api.isSimulationSuccess(sim2)) {
     const errText = "error" in sim2 ? String(sim2.error) : "Pass-2 __check_auth simulation failed";
     throw new SorobanPolicyError(errText, "events" in sim2 ? sim2.events : undefined, true);
   }
+  const resources = extractSimResources(sim2);
 
   if (params.simulateOnly) {
     return {
@@ -435,6 +536,7 @@ export async function invokeWithLifeboatAuth(params: {
       ledger: sim2.latestLedger,
       feeChargedStroops: sim2.minResourceFee,
       explorerUrl: "",
+      ...resources,
       returnValue: sim2.result?.retval ? scValToNative(sim2.result.retval) : undefined,
     };
   }
@@ -442,7 +544,7 @@ export async function invokeWithLifeboatAuth(params: {
   const finalTx = rpc.assembleTransaction(signedAuthTx, sim2).build();
   finalTx.sign(params.feePayer);
 
-  const sent = await server.sendTransaction(finalTx);
+  const sent = await withRpcRetry(() => server.sendTransaction(finalTx));
   if (sent.status === "ERROR") {
     throw new Error(`Send transaction failed: ${JSON.stringify(sent.errorResult)}`);
   }
@@ -450,6 +552,7 @@ export async function invokeWithLifeboatAuth(params: {
   return {
     ...receipt,
     feeChargedStroops: sim2.minResourceFee,
+    ...resources,
   };
 }
 
@@ -462,24 +565,40 @@ export async function deployVaultViaFactory(params: {
   passkeyCredId: Uint8Array;
   pqTier: PqTier;
   pqPublicKey: Uint8Array;
+  spendToken: string;
   dailyLimitStroops: bigint;
   windowSecs: number;
   recoveryDelaySecs: number;
-  guardianCooldownSecs: number;
+  lifeboatDelaySecs: number;
+  lifeboatAddress: string;
+  sweepTokens?: string[];
+  requireUv?: boolean;
 }): Promise<{ vaultAddress: string; receipt: TxReceipt }> {
+  const sweepVec = xdr.ScVal.scvVec(
+    (params.sweepTokens ?? []).map((addr) => Address.fromString(addr).toScVal()),
+  );
   const receipt = await submitStandardInvocation({
     server: params.server,
     feePayer: params.feePayer,
     contractId: params.factoryId,
-    method: "deploy_account",
+    method: "deploy",
     args: [
       xdr.ScVal.scvBytes(params.salt32 as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0]),
-      encodePasskeySigner(params.passkeyPubkey65, params.passkeyCredId),
+      encodePasskeySignerV2({
+        pubkey65: params.passkeyPubkey65,
+        credId: params.passkeyCredId,
+        requireUv: params.requireUv ?? true,
+      }),
       encodePqPublicKey(params.pqTier, params.pqPublicKey),
-      encodeI128(params.dailyLimitStroops),
-      xdr.ScVal.scvU64(xdr.Uint64.fromString(String(params.windowSecs))),
-      xdr.ScVal.scvU64(xdr.Uint64.fromString(String(params.recoveryDelaySecs))),
-      xdr.ScVal.scvU64(xdr.Uint64.fromString(String(params.guardianCooldownSecs))),
+      encodePolicyConfigV2({
+        spendToken: params.spendToken,
+        dailyLimitStroops: params.dailyLimitStroops,
+        windowSecs: params.windowSecs,
+        recoveryDelaySecs: params.recoveryDelaySecs,
+        lifeboatDelaySecs: params.lifeboatDelaySecs,
+      }),
+      Address.fromString(params.lifeboatAddress).toScVal(),
+      sweepVec,
     ],
   });
   return {

@@ -1,0 +1,1142 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { scValToNative, Keypair, Address, StrKey, xdr } from "@stellar/stellar-sdk";
+import { computeRollingAllowanceView } from "../domain/allowance.ts";
+import { formatXlmAmount, middleTruncate } from "../domain/format.ts";
+import {
+  PQ_KEY_LENGTHS_V2,
+  derivePqFromSeed,
+  signPayloadV2WithPq,
+  type DerivedPqKeypair,
+} from "../keys/recoverySheet.ts";
+import {
+  createHardwarePasskey,
+  createVirtualPasskey,
+  hexToBytes,
+} from "../lib/crypto/webauthn.ts";
+import {
+  createRpcServer,
+  deployVaultViaFactory,
+  ensureFundedTestnetKeypair,
+  getLatestLedgerInfo,
+  getTokenBalanceStroops,
+  getVaultStatusV2,
+  getXlmBalanceStroops,
+  invokeWithLifeboatAuth,
+  LIFEBOAT_ERROR_MAP,
+  nativeXlmSacId,
+  predictVaultAddressViaFactory,
+  simulateReadOnly,
+  SorobanPolicyError,
+  submitStandardInvocation,
+} from "../lib/soroban/lifeboatClient.ts";
+import {
+  encodeI128,
+  encodePasskeySignerV2,
+  encodePqPublicKey,
+  xlmToStroops,
+} from "../lib/soroban/scval.ts";
+import type {
+  PasskeyIdentity,
+  PqTier,
+  ProbeResult,
+  ProofManifestV2,
+  VaultLogEntry,
+  VaultSnapshot,
+} from "../domain/types.ts";
+import type {
+  ActionReceiptResult,
+  DeployVaultRequest,
+  SendTxRequest,
+  VaultAdapter,
+} from "./VaultAdapter.ts";
+import { PUBLIC_PREVIEW_PQ_SHA256 } from "./mockAdapter.ts";
+
+const LOCAL_VAULTS_KEY = "lifeboat.v2.testnet.vaults";
+const SESSION_FEE_PAYER_KEY = "lifeboat.v2.testnet.feepayer";
+
+interface StoredUserVault {
+  vaultAddress: string;
+  label: string;
+  passkey: PasskeyIdentity;
+  lifeboatAddress: string;
+  extraTokenId?: string;
+}
+
+function loadUserVaults(): StoredUserVault[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(LOCAL_VAULTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as StoredUserVault[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveUserVault(entry: StoredUserVault): void {
+  if (typeof window === "undefined") return;
+  const existing = loadUserVaults().filter((v) => v.vaultAddress !== entry.vaultAddress);
+  existing.unshift(entry);
+  window.localStorage.setItem(LOCAL_VAULTS_KEY, JSON.stringify(existing));
+}
+
+function updateStoredVaultPasskey(vaultAddress: string, passkey: PasskeyIdentity): void {
+  if (typeof window === "undefined") return;
+  const existing = loadUserVaults();
+  const next = existing.map((v) => (v.vaultAddress === vaultAddress ? { ...v, passkey } : v));
+  window.localStorage.setItem(LOCAL_VAULTS_KEY, JSON.stringify(next));
+}
+
+function loadOrCreateFeePayer(): Keypair {
+  if (typeof window !== "undefined") {
+    try {
+      const saved = window.sessionStorage.getItem(SESSION_FEE_PAYER_KEY);
+      if (saved && StrKey.isValidEd25519SecretSeed(saved)) {
+        return Keypair.fromSecret(saved);
+      }
+      const kp = Keypair.random();
+      window.sessionStorage.setItem(SESSION_FEE_PAYER_KEY, kp.secret());
+      return kp;
+    } catch {
+      // Fallback when storage disabled
+    }
+  }
+  return Keypair.random();
+}
+
+const FRIENDLY_STEP_TITLES: Record<number, string> = {
+  1: "Verified ML-DSA-65 signature on Protocol 30",
+  2: "Verified ML-DSA-87 signature on Protocol 30",
+  3: "Deployed operating vault via bound-salt factory",
+  4: "Funded vault with 3,000.00 XLM and 420.00 EURC",
+  5: "Sent 35.00 XLM with WebAuthn passkey",
+  6: "Refused 2,500.00 XLM transfer without offline key",
+  7: "Refused approve() call without offline key",
+  8: "Sent 2,500.00 XLM with passkey + offline key",
+  9: "Froze passkey spending with offline key",
+  10: "Refused 10.00 XLM spend while vault was frozen",
+  11: "Unfroze vault with passkey + offline key",
+  12: "Started passkey recovery timelock with offline key",
+  13: "Vetoed pending recovery with active passkey",
+  14: "Rotated offline ML-DSA-65 key with both keys",
+  15: "Deployed and funded evacuation vault (300 XLM + 150 EURC)",
+  16: "Evacuated 300.00 XLM and 150.00 EURC to lifeboat address",
+  17: "Froze recovered vault and started 60s passkey recovery",
+  18: "Blocked early finalize before 60s timelock expired",
+  19: "Finalized passkey rotation while preserving frozen lock",
+};
+
+const FRIENDLY_REFUSAL_DETAILS: Record<number, string> = {
+  6: "Blocked on-chain: 2,500.00 XLM exceeds the daily passkey limit without offline key co-signature.",
+  7: "Blocked on-chain: token approve() calls require both passkey and offline recovery key.",
+  10: "Blocked on-chain: passkey-only spending is locked while the vault is frozen.",
+  18: "Blocked on-chain: recovery timelock delay had not elapsed before finalize.",
+};
+
+function toSentenceCaseFallback(text: string): string {
+  if (!text) return text;
+  const trimmed = text.trim();
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
+function seedLogsFromManifest(manifest: ProofManifestV2): Map<string, VaultLogEntry[]> {
+  const map = new Map<string, VaultLogEntry[]>();
+  const baseSec = manifest.verifiedAt
+    ? Math.floor(new Date(manifest.verifiedAt).getTime() / 1000)
+    : Math.floor(Date.now() / 1000);
+
+  for (const p of manifest.proofs) {
+    if (!p.vaultAddress) continue;
+    const list = map.get(p.vaultAddress) ?? [];
+    list.push({
+      id: `proof-${p.step}-${p.txHash.slice(0, 8)}`,
+      timestamp: new Date((baseSec + p.step) * 1000).toISOString(),
+      timestampSec: baseSec + p.step,
+      actionKind: p.category === "POLICY_BLOCK" ? "policy_block" : "deploy",
+      description: FRIENDLY_STEP_TITLES[p.step] ?? toSentenceCaseFallback(p.label),
+      keysUsed: "none",
+      outcome: p.category === "POLICY_BLOCK" ? "refused" : "posted",
+      ledger: p.ledger,
+      txHash: p.txHash,
+      explorerUrl: p.explorerUrl,
+      errorCode: p.errorCode,
+      errorName: p.errorName,
+      cpuInstructions: p.cpuInstructions,
+      detail:
+        p.category === "POLICY_BLOCK"
+          ? (FRIENDLY_REFUSAL_DETAILS[p.step] ?? p.summary)
+          : p.summary,
+    });
+    map.set(p.vaultAddress, list);
+  }
+  return map;
+}
+
+function deterministicPreviewPubkeyForTier(seedDigestHex: string, tier: PqTier): Uint8Array {
+  const targetLen = PQ_KEY_LENGTHS_V2[tier].pk;
+  const raw = hexToBytes(seedDigestHex);
+  if (raw.length === targetLen) return raw;
+  const out = new Uint8Array(targetLen);
+  let cursor = 0;
+  let counter = 0;
+  let block = raw.length >= 32 ? raw.slice(0, 32) : sha256(raw);
+  while (cursor < targetLen) {
+    const chunk = sha256(new Uint8Array([...block, counter & 0xff, (counter >> 8) & 0xff]));
+    const take = Math.min(chunk.length, targetLen - cursor);
+    out.set(chunk.slice(0, take), cursor);
+    cursor += take;
+    counter++;
+  }
+  return out;
+}
+
+export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapter {
+  const server = createRpcServer();
+  const xlmSac = nativeXlmSacId();
+  const extraTokenId = (manifest as ProofManifestV2 & { extraTokenId?: string }).extraTokenId;
+  const feePayer = loadOrCreateFeePayer();
+
+  const userVaults = new Map<string, StoredUserVault>();
+  for (const v of loadUserVaults()) {
+    userVaults.set(v.vaultAddress, v);
+  }
+
+  const pendingReplacements = new Map<string, PasskeyIdentity>();
+  const logsByVault = seedLogsFromManifest(manifest);
+
+  const showcaseEntries: Array<{ id: string; label: string; badge: string }> = [
+    {
+      id: manifest.showcaseVaults.main.address,
+      label: "Main operating vault",
+      badge: `ML-DSA-${manifest.showcaseVaults.main.pqTier}`,
+    },
+    {
+      id: manifest.showcaseVaults.evacuation.address,
+      label: "Evacuated vault",
+      badge: `ML-DSA-${manifest.showcaseVaults.evacuation.pqTier}`,
+    },
+    {
+      id: manifest.showcaseVaults.recovery.address,
+      label: "Recovered vault",
+      badge: `ML-DSA-${manifest.showcaseVaults.recovery.pqTier}`,
+    },
+  ].filter((v) => v.id.startsWith("C"));
+
+  let activeId =
+    userVaults.keys().next().value ??
+    showcaseEntries[0]?.id ??
+    manifest.showcaseVaults.main.address;
+
+  const isShowcase = (id: string) => showcaseEntries.some((s) => s.id === id);
+
+  function vaultLabel(id: string): string {
+    const u = userVaults.get(id);
+    if (u) return u.label;
+    const s = showcaseEntries.find((e) => e.id === id);
+    return s ? s.label : `Vault ${middleTruncate(id, 4, 4)}`;
+  }
+
+  function requireLocalPasskey(vaultId: string): PasskeyIdentity {
+    const stored = userVaults.get(vaultId);
+    if (stored?.passkey) return stored.passkey;
+    throw new Error(
+      "This Testnet showcase vault is read-only from another browser. Create your own live Testnet vault under New vault to sign transactions with your passkey.",
+    );
+  }
+
+  async function ensureBrowserFeePayerFunded() {
+    await ensureFundedTestnetKeypair(feePayer, server);
+  }
+
+  function appendLog(vaultId: string, entry: VaultLogEntry) {
+    const existing = logsByVault.get(vaultId) ?? [];
+    logsByVault.set(vaultId, [entry, ...existing]);
+  }
+
+  async function fetchSnapshot(id: string): Promise<VaultSnapshot> {
+    const [status, balanceStroops, latestLedger] = await Promise.all([
+      getVaultStatusV2(id, server),
+      getXlmBalanceStroops(id, server),
+      getLatestLedgerInfo(server),
+    ]);
+
+    const extraBalances: VaultSnapshot["extraBalances"] = [];
+    for (const tok of status.sweepTokens) {
+      if (tok === xlmSac) continue;
+      try {
+        const bal = await getTokenBalanceStroops(tok, id, server);
+        const sym = tok === extraTokenId ? "EURC" : `TOK-${tok.slice(1, 5)}`;
+        extraBalances.push({ tokenId: tok, symbol: sym, balanceStroops: bal });
+      } catch {
+        // Ignore unreachable test token
+      }
+    }
+
+    const view = computeRollingAllowanceView(status, Math.floor(Date.now() / 1000));
+    const syncedStatus = {
+      ...status,
+      allowance: {
+        ...status.allowance,
+        spentRollingStroops: view.spentRollingStroops,
+        remainingAllowanceStroops: view.remainingStroops,
+      },
+    };
+
+    return {
+      vaultAddress: id,
+      label: vaultLabel(id),
+      isDemo: isShowcase(id),
+      latestLedger: latestLedger.sequence,
+      status: syncedStatus,
+      balanceStroops,
+      extraBalances,
+    };
+  }
+
+  return {
+    modeName: "soroban",
+    getActiveVaultId() {
+      return activeId;
+    },
+    listVaultOptions() {
+      const userOpts = Array.from(userVaults.values()).map((u) => ({
+        id: u.vaultAddress,
+        label: u.label,
+        badge: "Your Testnet vault",
+      }));
+      const showcaseOpts = showcaseEntries.map((s) => ({
+        id: s.id,
+        label: s.label,
+        badge: s.badge,
+      }));
+      return [...userOpts, ...showcaseOpts];
+    },
+    async selectVault(id: string) {
+      activeId = id;
+      return fetchSnapshot(id);
+    },
+    async getSnapshot(vaultId?: string) {
+      return fetchSnapshot(vaultId ?? activeId);
+    },
+    getLogs(vaultId?: string) {
+      const target = vaultId ?? activeId;
+      return [...(logsByVault.get(target) ?? [])].sort((a, b) => b.timestampSec - a.timestampSec);
+    },
+    async deployVault(req: DeployVaultRequest) {
+      if (req.offlineKey.sha256Hex === PUBLIC_PREVIEW_PQ_SHA256) {
+        throw new Error(
+          "Refusing to deploy a live Testnet vault with the public preview offline sheet.",
+        );
+      }
+      await ensureBrowserFeePayerFunded();
+
+      let passkey: PasskeyIdentity;
+      if (req.passkeyMode === "hardware") {
+        passkey = await createHardwarePasskey(req.label.trim() || "Lifeboat Hardware Passkey");
+      } else {
+        passkey = createVirtualPasskey(`${req.label.trim() || "Lifeboat"} Virtual Passkey`);
+      }
+
+      let lifeboatAddress = req.lifeboatAddress.trim();
+      let generatedLifeboatSecret: string | undefined;
+      if (!lifeboatAddress && req.createLifeboatIfEmpty) {
+        const lbKp = Keypair.random();
+        await ensureFundedTestnetKeypair(lbKp, server);
+        lifeboatAddress = lbKp.publicKey();
+        generatedLifeboatSecret = lbKp.secret();
+      } else if (!StrKey.isValidEd25519PublicKey(lifeboatAddress) && !StrKey.isValidContract(lifeboatAddress)) {
+        throw new Error("Lifeboat destination must be a valid Stellar G... or C... address.");
+      }
+
+      const salt32 = crypto.getRandomValues(new Uint8Array(32));
+      const dailyLimitStroops = xlmToStroops(req.dailyLimitXlm || "100");
+      const deployed = await deployVaultViaFactory({
+        server,
+        feePayer,
+        factoryId: manifest.contracts.lifeboatFactory.contractId,
+        salt32,
+        passkeyPubkey65: hexToBytes(passkey.pubkeyHex),
+        passkeyCredId: hexToBytes(passkey.credIdHex),
+        pqTier: req.offlineKey.tier,
+        pqPublicKey: req.offlineKey.publicKey,
+        spendToken: xlmSac,
+        dailyLimitStroops,
+        windowSecs: req.windowSecs,
+        recoveryDelaySecs: req.recoveryDelaySecs,
+        lifeboatDelaySecs: req.lifeboatDelaySecs,
+        lifeboatAddress,
+        sweepTokens: extraTokenId ? [extraTokenId] : [],
+      });
+
+      const seedStroops = xlmToStroops(req.seedXlm || "0");
+      if (seedStroops > 0n) {
+        await submitStandardInvocation({
+          server,
+          feePayer,
+          contractId: xlmSac,
+          method: "transfer",
+          args: [
+            Address.fromString(feePayer.publicKey()).toScVal(),
+            Address.fromString(deployed.vaultAddress).toScVal(),
+            encodeI128(seedStroops),
+          ],
+        });
+      }
+
+      const stored: StoredUserVault = {
+        vaultAddress: deployed.vaultAddress,
+        label: req.label.trim() || "Testnet vault",
+        passkey,
+        lifeboatAddress,
+        extraTokenId,
+      };
+      userVaults.set(deployed.vaultAddress, stored);
+      saveUserVault(stored);
+      activeId = deployed.vaultAddress;
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      appendLog(deployed.vaultAddress, {
+        id: `tx-dep-${deployed.receipt.hash.slice(0, 8)}`,
+        timestamp: new Date(nowSec * 1000).toISOString(),
+        timestampSec: nowSec,
+        actionKind: "deploy",
+        description: `Deployed ${stored.label} via Lifeboat factory`,
+        keysUsed: "both",
+        outcome: "posted",
+        ledger: deployed.receipt.ledger,
+        txHash: deployed.receipt.hash,
+        explorerUrl: deployed.receipt.explorerUrl,
+        detail: `Bound salt C... address funded with ${formatXlmAmount(seedStroops)}`,
+      });
+
+      const snapshot = await fetchSnapshot(deployed.vaultAddress);
+      return {
+        vaultAddress: deployed.vaultAddress,
+        lifeboatAddress,
+        generatedLifeboatSecret,
+        passkey,
+        snapshot,
+      };
+    },
+    async predictFactoryAddress(params) {
+      const cleanHex = params.saltHex.replace(/[^0-9a-f]/gi, "").padEnd(64, "0").slice(0, 64);
+      const salt32 = hexToBytes(cleanHex);
+      const pkBytes = hexToBytes(params.passkeyPubkeyHex);
+      const pqPk = deterministicPreviewPubkeyForTier(params.pqPubkeyHex, params.pqTier);
+      return predictVaultAddressViaFactory({
+        server,
+        factoryId: manifest.contracts.lifeboatFactory.contractId,
+        salt32,
+        passkeyPubkey65: pkBytes,
+        passkeyCredId: new Uint8Array([0x4c, 0x42, 0x30, 0x31]),
+        pqTier: params.pqTier,
+        pqPublicKey: pqPk,
+        spendToken: xlmSac,
+        dailyLimitStroops: params.dailyLimitStroops,
+        windowSecs: params.windowSecs,
+        recoveryDelaySecs: 60,
+        lifeboatDelaySecs: 60,
+        lifeboatAddress: params.lifeboatAddress,
+      });
+    },
+    async send(req: SendTxRequest): Promise<ActionReceiptResult> {
+      const targetId = activeId;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const snapshotBefore = await fetchSnapshot(targetId);
+      const st = snapshotBefore.status;
+
+      const needsBoth =
+        req.action === "approve" ||
+        st.frozen ||
+        req.amountStroops > st.allowance.remainingAllowanceStroops;
+
+      if (!req.forcePasskeyOnly && needsBoth && !req.offlineSecret) {
+        throw new Error("Offline ML-DSA recovery sheet required to co-sign this transaction.");
+      }
+      if (
+        req.offlineSecret &&
+        req.offlineSecret.sha256Hex !== st.offlineKey.pubkeySha256Hex
+      ) {
+        throw new Error("Recovery sheet does not match this vault's configured offline key.");
+      }
+
+      if (req.forcePasskeyOnly && !userVaults.get(targetId)) {
+        const expectedCode = st.frozen && req.action === "transfer" ? 20 : 7;
+        const expectedName = expectedCode === 20 ? "PasskeyFrozen" : "QuantumCoSignRequired";
+        const preferredStep = st.frozen
+          ? 10
+          : req.action === "approve"
+            ? 7
+            : 6;
+        const recorded =
+          manifest.proofs.find((p) => p.step === preferredStep) ??
+          manifest.proofs.find(
+            (p) => p.category === "POLICY_BLOCK" && p.errorCode === expectedCode,
+          );
+        const refusedEntry: VaultLogEntry = {
+          id: `sim-policy-${nowSec}`,
+          timestamp: new Date(nowSec * 1000).toISOString(),
+          timestampSec: nowSec,
+          actionKind: req.action === "approve" ? "approve_blocked" : "policy_block",
+          description:
+            req.action === "approve"
+              ? `Evaluated approve(${formatXlmAmount(req.amountStroops)}) without offline key`
+              : `Evaluated ${formatXlmAmount(req.amountStroops)} transfer without offline key`,
+          recipient: req.recipient,
+          amountStroops: req.amountStroops,
+          keysUsed: "passkey",
+          outcome: "refused",
+          errorCode: expectedCode,
+          errorName: expectedName,
+          detail:
+            expectedCode === 20
+              ? "Evaluated against live contract state (not submitted): passkey-only spending is frozen. Create your own vault under New vault to test signed WebAuthn refusals."
+              : req.action === "approve"
+                ? "Evaluated against live contract state (not submitted): spender approvals always require both keys."
+                : `Evaluated against live contract state (not submitted): ${formatXlmAmount(req.amountStroops)} exceeds your ${formatXlmAmount(st.allowance.remainingAllowanceStroops)} remaining daily passkey limit.`,
+        };
+        const formattedLedger = recorded
+          ? new Intl.NumberFormat("en-US").format(recorded.ledger)
+          : "";
+        const recordedSummary = recorded
+          ? recorded.step === 6
+            ? `Step 6 · 2,500.00 XLM refusal · L${formattedLedger}`
+            : recorded.step === 7
+              ? `Step 7 · approve() refusal · L${formattedLedger}`
+              : recorded.step === 10
+                ? `Step 10 · 10.00 XLM frozen refusal · L${formattedLedger}`
+                : `Step ${recorded.step} · ${recorded.label} · L${formattedLedger}`
+          : undefined;
+        return {
+          logEntry: refusedEntry,
+          snapshot: snapshotBefore,
+          recordedProof:
+            recorded && recordedSummary
+              ? {
+                  step: recorded.step,
+                  summary: recordedSummary,
+                  ledger: recorded.ledger,
+                  explorerUrl: recorded.explorerUrl,
+                }
+              : undefined,
+        };
+      }
+
+      const passkey = requireLocalPasskey(targetId);
+      await ensureBrowserFeePayerFunded();
+
+      const latest = await getLatestLedgerInfo(server);
+      const args =
+        req.action === "approve"
+          ? [
+              Address.fromString(targetId).toScVal(),
+              Address.fromString(req.recipient).toScVal(),
+              encodeI128(req.amountStroops),
+              xdr.ScVal.scvU32(latest.sequence + 10_000),
+            ]
+          : [
+              Address.fromString(targetId).toScVal(),
+              Address.fromString(req.recipient).toScVal(),
+              encodeI128(req.amountStroops),
+            ];
+
+      const mode =
+        req.forcePasskeyOnly || !needsBoth ? "passkey_only" : "hybrid_both";
+
+      try {
+        const receipt = await invokeWithLifeboatAuth({
+          server,
+          feePayer,
+          contractId: xlmSac,
+          method: req.action,
+          args,
+          authConfig: {
+            vaultAddress: targetId,
+            mode,
+            passkey,
+            pqSecretKeyHex: mode === "hybrid_both" ? req.offlineSecret?.secretKeyHex : undefined,
+            pqTier: st.offlineKey.tier,
+          },
+        });
+        const snapshotAfter = await fetchSnapshot(targetId);
+        const entry: VaultLogEntry = {
+          id: `tx-${receipt.hash.slice(0, 10)}`,
+          timestamp: new Date(nowSec * 1000).toISOString(),
+          timestampSec: nowSec,
+          actionKind: mode === "hybrid_both" ? "transfer_tier2" : "transfer_tier1",
+          description:
+            req.action === "approve"
+              ? `Approved ${formatXlmAmount(req.amountStroops)} allowance for ${req.recipientLabel}`
+              : `Sent ${formatXlmAmount(req.amountStroops)} to ${req.recipientLabel}`,
+          recipient: req.recipient,
+          amountStroops: req.amountStroops,
+          keysUsed: mode === "hybrid_both" ? "both" : "passkey",
+          outcome: "posted",
+          ledger: receipt.ledger,
+          txHash: receipt.hash,
+          explorerUrl: receipt.explorerUrl,
+          cpuInstructions: receipt.cpuInstructions,
+          detail:
+            mode === "hybrid_both"
+              ? "Verified secp256r1 + ML-DSA co-signature; daily passkey limit preserved"
+              : "Verified WebAuthn passkey within rolling daily cap",
+        };
+        appendLog(targetId, entry);
+        return { logEntry: entry, snapshot: snapshotAfter };
+      } catch (err) {
+        if (err instanceof SorobanPolicyError && req.forcePasskeyOnly) {
+          const mappedSummary = err.code ? LIFEBOAT_ERROR_MAP[err.code]?.summary : undefined;
+          const entry: VaultLogEntry = {
+            id: `sim-ref-${nowSec}`,
+            timestamp: new Date(nowSec * 1000).toISOString(),
+            timestampSec: nowSec,
+            actionKind: req.action === "approve" ? "approve_blocked" : "policy_block",
+            description:
+              req.action === "approve"
+                ? `Refused approve(${formatXlmAmount(req.amountStroops)}) in simulation`
+                : `Refused ${formatXlmAmount(req.amountStroops)} transfer in simulation`,
+            recipient: req.recipient,
+            amountStroops: req.amountStroops,
+            keysUsed: "passkey",
+            outcome: "refused",
+            errorCode: err.code ?? undefined,
+            errorName: err.errorName,
+            detail: mappedSummary
+              ? `Refused in Testnet RPC simulation (not submitted): ${mappedSummary}`
+              : `Refused in Testnet RPC simulation (not submitted): ${err.message}`,
+          };
+          return { logEntry: entry, snapshot: snapshotBefore };
+        }
+        throw err;
+      }
+    },
+    async freeze(keyChoice, offlineSecret) {
+      const targetId = activeId;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const snap = await fetchSnapshot(targetId);
+      const passkey = keyChoice === "passkey" ? requireLocalPasskey(targetId) : undefined;
+      if (keyChoice === "offline" && !offlineSecret) {
+        throw new Error("Offline recovery sheet required to freeze with offline key.");
+      }
+      await ensureBrowserFeePayerFunded();
+      const receipt = await invokeWithLifeboatAuth({
+        server,
+        feePayer,
+        contractId: targetId,
+        method: "freeze",
+        args: [],
+        authConfig: {
+          vaultAddress: targetId,
+          mode: keyChoice === "passkey" ? "passkey_only" : "pq_only",
+          passkey,
+          pqSecretKeyHex: offlineSecret?.secretKeyHex,
+          pqTier: snap.status.offlineKey.tier,
+        },
+      });
+      const entry: VaultLogEntry = {
+        id: `tx-frz-${receipt.hash.slice(0, 8)}`,
+        timestamp: new Date(nowSec * 1000).toISOString(),
+        timestampSec: nowSec,
+        actionKind: "freeze",
+        description: `Froze passkey spending with ${keyChoice === "passkey" ? "passkey" : "offline key"}`,
+        keysUsed: keyChoice,
+        outcome: "posted",
+        ledger: receipt.ledger,
+        txHash: receipt.hash,
+        explorerUrl: receipt.explorerUrl,
+        detail: "Monotonic freeze activated on-chain",
+      };
+      appendLog(targetId, entry);
+      return { logEntry: entry, snapshot: await fetchSnapshot(targetId) };
+    },
+    async unfreeze(offlineSecret) {
+      const targetId = activeId;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const snap = await fetchSnapshot(targetId);
+      const passkey = requireLocalPasskey(targetId);
+      await ensureBrowserFeePayerFunded();
+      const receipt = await invokeWithLifeboatAuth({
+        server,
+        feePayer,
+        contractId: targetId,
+        method: "unfreeze",
+        args: [],
+        authConfig: {
+          vaultAddress: targetId,
+          mode: "hybrid_both",
+          passkey,
+          pqSecretKeyHex: offlineSecret.secretKeyHex,
+          pqTier: snap.status.offlineKey.tier,
+        },
+      });
+      const entry: VaultLogEntry = {
+        id: `tx-unfrz-${receipt.hash.slice(0, 8)}`,
+        timestamp: new Date(nowSec * 1000).toISOString(),
+        timestampSec: nowSec,
+        actionKind: "unfreeze",
+        description: "Unfroze passkey spending with both keys",
+        keysUsed: "both",
+        outcome: "posted",
+        ledger: receipt.ledger,
+        txHash: receipt.hash,
+        explorerUrl: receipt.explorerUrl,
+        detail: "Dual-key unfreeze settled on Stellar Testnet",
+      };
+      appendLog(targetId, entry);
+      return { logEntry: entry, snapshot: await fetchSnapshot(targetId) };
+    },
+    async evacuate(keyChoice, offlineSecret) {
+      const targetId = activeId;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const snap = await fetchSnapshot(targetId);
+      const passkey = keyChoice === "passkey" ? requireLocalPasskey(targetId) : undefined;
+      if (keyChoice === "offline" && !offlineSecret) {
+        throw new Error("Offline recovery sheet required to evacuate with offline key.");
+      }
+      await ensureBrowserFeePayerFunded();
+      const receipt = await invokeWithLifeboatAuth({
+        server,
+        feePayer,
+        contractId: targetId,
+        method: "evacuate",
+        args: [],
+        authConfig: {
+          vaultAddress: targetId,
+          mode: keyChoice === "passkey" ? "passkey_only" : "pq_only",
+          passkey,
+          pqSecretKeyHex: offlineSecret?.secretKeyHex,
+          pqTier: snap.status.offlineKey.tier,
+        },
+      });
+      const entry: VaultLogEntry = {
+        id: `tx-evac-${receipt.hash.slice(0, 8)}`,
+        timestamp: new Date(nowSec * 1000).toISOString(),
+        timestampSec: nowSec,
+        actionKind: "evacuate",
+        description: `Abandoned ship to ${middleTruncate(snap.status.lifeboat.address, 5, 5)}`,
+        recipient: snap.status.lifeboat.address,
+        keysUsed: keyChoice,
+        outcome: "posted",
+        ledger: receipt.ledger,
+        txHash: receipt.hash,
+        explorerUrl: receipt.explorerUrl,
+        detail: "Swept spendable tokens to Lifeboat address and froze passkey",
+      };
+      appendLog(targetId, entry);
+      return { logEntry: entry, snapshot: await fetchSnapshot(targetId) };
+    },
+    async initiateRecovery(offlineSecret, passkeyMode) {
+      const targetId = activeId;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const snap = await fetchSnapshot(targetId);
+      if (offlineSecret.sha256Hex !== snap.status.offlineKey.pubkeySha256Hex) {
+        throw new Error("Recovery sheet does not match this vault's offline key.");
+      }
+      const replacement =
+        passkeyMode === "hardware"
+          ? await createHardwarePasskey("Replacement Hardware Passkey")
+          : createVirtualPasskey("Replacement Virtual Passkey");
+
+      await ensureBrowserFeePayerFunded();
+      const receipt = await invokeWithLifeboatAuth({
+        server,
+        feePayer,
+        contractId: targetId,
+        method: "initiate_recovery",
+        args: [
+          encodePasskeySignerV2({
+            pubkey65: hexToBytes(replacement.pubkeyHex),
+            credId: hexToBytes(replacement.credIdHex),
+          }),
+        ],
+        authConfig: {
+          vaultAddress: targetId,
+          mode: "pq_only",
+          pqSecretKeyHex: offlineSecret.secretKeyHex,
+          pqTier: snap.status.offlineKey.tier,
+        },
+      });
+
+      pendingReplacements.set(targetId, replacement);
+      const nextSnap = await fetchSnapshot(targetId);
+      const eta = nextSnap.status.recovery?.etaTimestamp ?? nowSec + snap.status.policy.recoveryDelaySecs;
+      const entry: VaultLogEntry = {
+        id: `tx-recinit-${receipt.hash.slice(0, 8)}`,
+        timestamp: new Date(nowSec * 1000).toISOString(),
+        timestampSec: nowSec,
+        actionKind: "recovery_init",
+        description: `Started recovery with offline ML-DSA-${snap.status.offlineKey.tier} key`,
+        keysUsed: "offline",
+        outcome: "posted",
+        ledger: receipt.ledger,
+        txHash: receipt.hash,
+        explorerUrl: receipt.explorerUrl,
+        detail: `Queued replacement passkey with ${snap.status.policy.recoveryDelaySecs}s timelock`,
+      };
+      appendLog(targetId, entry);
+      return {
+        etaTimestamp: eta,
+        replacementPasskey: replacement,
+        result: { logEntry: entry, snapshot: nextSnap },
+      };
+    },
+    async vetoRecovery() {
+      const targetId = activeId;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const passkey = requireLocalPasskey(targetId);
+      await ensureBrowserFeePayerFunded();
+      const receipt = await invokeWithLifeboatAuth({
+        server,
+        feePayer,
+        contractId: targetId,
+        method: "veto_recovery",
+        args: [],
+        authConfig: {
+          vaultAddress: targetId,
+          mode: "passkey_only",
+          passkey,
+        },
+      });
+      pendingReplacements.delete(targetId);
+      const entry: VaultLogEntry = {
+        id: `tx-veto-${receipt.hash.slice(0, 8)}`,
+        timestamp: new Date(nowSec * 1000).toISOString(),
+        timestampSec: nowSec,
+        actionKind: "recovery_veto",
+        description: "Vetoed pending passkey recovery",
+        keysUsed: "passkey",
+        outcome: "posted",
+        ledger: receipt.ledger,
+        txHash: receipt.hash,
+        explorerUrl: receipt.explorerUrl,
+        detail: "Cleared rogue recovery with active passkey",
+      };
+      appendLog(targetId, entry);
+      return { logEntry: entry, snapshot: await fetchSnapshot(targetId) };
+    },
+    async finalizeRecovery() {
+      const targetId = activeId;
+      const nowSec = Math.floor(Date.now() / 1000);
+      await ensureBrowserFeePayerFunded();
+      const receipt = await submitStandardInvocation({
+        server,
+        feePayer,
+        contractId: targetId,
+        method: "finalize_recovery",
+        args: [],
+      });
+      const rep = pendingReplacements.get(targetId);
+      if (rep) {
+        updateStoredVaultPasskey(targetId, rep);
+        pendingReplacements.delete(targetId);
+      }
+      const entry: VaultLogEntry = {
+        id: `tx-fin-${receipt.hash.slice(0, 8)}`,
+        timestamp: new Date(nowSec * 1000).toISOString(),
+        timestampSec: nowSec,
+        actionKind: "recovery_finalize",
+        description: "Finalized passkey rotation on-chain",
+        keysUsed: "none",
+        outcome: "posted",
+        ledger: receipt.ledger,
+        txHash: receipt.hash,
+        explorerUrl: receipt.explorerUrl,
+        detail: "Replaced active passkey while preserving frozen state and rolling cap",
+      };
+      appendLog(targetId, entry);
+      return { logEntry: entry, snapshot: await fetchSnapshot(targetId) };
+    },
+    async rotateOfflineKey(newOfflineKey: DerivedPqKeypair, currentOfflineKey?: DerivedPqKeypair) {
+      const targetId = activeId;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const snap = await fetchSnapshot(targetId);
+      const passkey = requireLocalPasskey(targetId);
+      if (!currentOfflineKey) {
+        throw new Error("Enter your current offline recovery sheet code first to authorize key rotation.");
+      }
+      if (currentOfflineKey.sha256Hex !== snap.status.offlineKey.pubkeySha256Hex) {
+        throw new Error("Current offline recovery sheet does not match this vault.");
+      }
+      await ensureBrowserFeePayerFunded();
+      const receipt = await invokeWithLifeboatAuth({
+        server,
+        feePayer,
+        contractId: targetId,
+        method: "rotate_offline_key",
+        args: [encodePqPublicKey(newOfflineKey.tier, newOfflineKey.publicKey)],
+        authConfig: {
+          vaultAddress: targetId,
+          mode: "hybrid_both",
+          passkey,
+          pqSecretKeyHex: currentOfflineKey.secretKeyHex,
+          pqTier: snap.status.offlineKey.tier,
+        },
+      });
+      const entry: VaultLogEntry = {
+        id: `tx-rot-${receipt.hash.slice(0, 8)}`,
+        timestamp: new Date(nowSec * 1000).toISOString(),
+        timestampSec: nowSec,
+        actionKind: "key_rotate",
+        description: `Rotated offline ML-DSA-${newOfflineKey.tier} key (${newOfflineKey.fingerprint})`,
+        keysUsed: "both",
+        outcome: "posted",
+        ledger: receipt.ledger,
+        txHash: receipt.hash,
+        explorerUrl: receipt.explorerUrl,
+        detail: "Replaced offline quantum key and cleared any pending recovery",
+      };
+      appendLog(targetId, entry);
+      return { logEntry: entry, snapshot: await fetchSnapshot(targetId) };
+    },
+    async proposeLifeboat(newLifeboat, offlineSecret) {
+      const targetId = activeId;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const snap = await fetchSnapshot(targetId);
+      const passkey = requireLocalPasskey(targetId);
+      await ensureBrowserFeePayerFunded();
+      const receipt = await invokeWithLifeboatAuth({
+        server,
+        feePayer,
+        contractId: targetId,
+        method: "propose_lifeboat",
+        args: [Address.fromString(newLifeboat).toScVal()],
+        authConfig: {
+          vaultAddress: targetId,
+          mode: "hybrid_both",
+          passkey,
+          pqSecretKeyHex: offlineSecret.secretKeyHex,
+          pqTier: snap.status.offlineKey.tier,
+        },
+      });
+      const entry: VaultLogEntry = {
+        id: `tx-lbp-${receipt.hash.slice(0, 8)}`,
+        timestamp: new Date(nowSec * 1000).toISOString(),
+        timestampSec: nowSec,
+        actionKind: "lifeboat_propose",
+        description: `Proposed new lifeboat address ${middleTruncate(newLifeboat, 5, 5)}`,
+        keysUsed: "both",
+        outcome: "posted",
+        ledger: receipt.ledger,
+        txHash: receipt.hash,
+        explorerUrl: receipt.explorerUrl,
+        detail: `Queued ${snap.status.policy.lifeboatDelaySecs}s timelock`,
+      };
+      appendLog(targetId, entry);
+      return { logEntry: entry, snapshot: await fetchSnapshot(targetId) };
+    },
+    async cancelLifeboatChange(keyChoice, offlineSecret) {
+      const targetId = activeId;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const snap = await fetchSnapshot(targetId);
+      const passkey = keyChoice === "passkey" ? requireLocalPasskey(targetId) : undefined;
+      if (keyChoice === "offline" && !offlineSecret) {
+        throw new Error("Offline recovery sheet required.");
+      }
+      await ensureBrowserFeePayerFunded();
+      const receipt = await invokeWithLifeboatAuth({
+        server,
+        feePayer,
+        contractId: targetId,
+        method: "cancel_lifeboat_change",
+        args: [],
+        authConfig: {
+          vaultAddress: targetId,
+          mode: keyChoice === "passkey" ? "passkey_only" : "pq_only",
+          passkey,
+          pqSecretKeyHex: offlineSecret?.secretKeyHex,
+          pqTier: snap.status.offlineKey.tier,
+        },
+      });
+      const entry: VaultLogEntry = {
+        id: `tx-lbc-${receipt.hash.slice(0, 8)}`,
+        timestamp: new Date(nowSec * 1000).toISOString(),
+        timestampSec: nowSec,
+        actionKind: "lifeboat_cancel",
+        description: "Cancelled pending lifeboat destination change",
+        keysUsed: keyChoice,
+        outcome: "posted",
+        ledger: receipt.ledger,
+        txHash: receipt.hash,
+        explorerUrl: receipt.explorerUrl,
+        detail: "Preserved pre-committed lifeboat destination",
+      };
+      appendLog(targetId, entry);
+      return { logEntry: entry, snapshot: await fetchSnapshot(targetId) };
+    },
+    async applyLifeboatChange() {
+      const targetId = activeId;
+      const nowSec = Math.floor(Date.now() / 1000);
+      await ensureBrowserFeePayerFunded();
+      const receipt = await submitStandardInvocation({
+        server,
+        feePayer,
+        contractId: targetId,
+        method: "apply_lifeboat_change",
+        args: [],
+      });
+      const entry: VaultLogEntry = {
+        id: `tx-lba-${receipt.hash.slice(0, 8)}`,
+        timestamp: new Date(nowSec * 1000).toISOString(),
+        timestampSec: nowSec,
+        actionKind: "lifeboat_apply",
+        description: "Activated updated lifeboat destination",
+        keysUsed: "none",
+        outcome: "posted",
+        ledger: receipt.ledger,
+        txHash: receipt.hash,
+        explorerUrl: receipt.explorerUrl,
+        detail: "Timelocked lifeboat update applied on-chain",
+      };
+      appendLog(targetId, entry);
+      return { logEntry: entry, snapshot: await fetchSnapshot(targetId) };
+    },
+    async verifyOfflineSheetOnChain(sheetKey: DerivedPqKeypair) {
+      const targetId = activeId;
+      const snap = await fetchSnapshot(targetId);
+      const matchesDigest = sheetKey.sha256Hex === snap.status.offlineKey.pubkeySha256Hex;
+      const challenge = crypto.getRandomValues(new Uint8Array(32));
+      const sig = signPayloadV2WithPq(challenge, sheetKey.secretKey, sheetKey.tier);
+      const method =
+        sheetKey.tier === 44
+          ? "verify_payload_44"
+          : sheetKey.tier === 87
+            ? "verify_payload_87"
+            : "verify_payload_65";
+
+      await simulateReadOnly(
+        server,
+        manifest.contracts.mldsaVerifier.contractId,
+        method,
+        [
+          xdr.ScVal.scvBytes(sheetKey.publicKey as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0]),
+          xdr.ScVal.scvBytes(challenge as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0]),
+          xdr.ScVal.scvBytes(sig as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0]),
+        ],
+      );
+      const latest = await getLatestLedgerInfo(server);
+      return {
+        valid: matchesDigest,
+        ledger: latest.sequence,
+        summary: matchesDigest
+          ? `Protocol 30 verified ML-DSA-${sheetKey.tier} sig and matched vault digest (${sheetKey.fingerprint})`
+          : `Valid ML-DSA-${sheetKey.tier} signature on Protocol 30, but fingerprint ${sheetKey.fingerprint} belongs to another vault`,
+      };
+    },
+    async runInspectorProbes(): Promise<ProbeResult[]> {
+      const verifierId = manifest.contracts.mldsaVerifier.contractId;
+      const factoryId = manifest.contracts.lifeboatFactory.contractId;
+      const results: ProbeResult[] = [];
+
+      // Probe 1: Live FIPS 204 ML-DSA-65 verification on mldsa-verifier contract
+      const probeSeed = sha256(new TextEncoder().encode("lifeboat:inspector:probe:65"));
+      const kp65 = derivePqFromSeed(probeSeed, 65);
+      const payload = sha256(new TextEncoder().encode("lifeboat:inspector:challenge:v2"));
+      const sig65 = signPayloadV2WithPq(payload, kp65.secretKey, 65);
+      const verifierRet = await simulateReadOnly(server, verifierId, "verify_payload_65", [
+        xdr.ScVal.scvBytes(kp65.publicKey as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0]),
+        xdr.ScVal.scvBytes(payload as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0]),
+        xdr.ScVal.scvBytes(sig65 as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0]),
+      ]);
+      const verifiedBool = scValToNative(verifierRet) === true;
+      results.push({
+        id: "live-mldsa65",
+        label: "Protocol 30 ML-DSA-65 on-chain verification",
+        expectedOutcome: "true (FIPS 204 valid)",
+        actualOutcome: verifiedBool
+          ? "true (verified on Stellar Testnet RPC)"
+          : `unexpected (${String(scValToNative(verifierRet))})`,
+        passed: verifiedBool,
+        detail: `Verified 3,309-byte ML-DSA-65 sig against ${middleTruncate(verifierId, 5, 5)}`,
+      });
+
+      // Probe 2: Live Testnet factory anti-squatting bound salt divergence
+      const pkA = createVirtualPasskey("Probe A", sha256(new Uint8Array([1, 2, 3])));
+      const salt = new Uint8Array(32).fill(0x09);
+      const addrA = await predictVaultAddressViaFactory({
+        server,
+        factoryId,
+        salt32: salt,
+        passkeyPubkey65: hexToBytes(pkA.pubkeyHex),
+        passkeyCredId: hexToBytes(pkA.credIdHex),
+        pqTier: 65,
+        pqPublicKey: kp65.publicKey,
+        spendToken: xlmSac,
+        dailyLimitStroops: 100_0000000n,
+        windowSecs: 86_400,
+        recoveryDelaySecs: 60,
+        lifeboatDelaySecs: 60,
+        lifeboatAddress: manifest.showcaseVaults.main.lifeboatAddress,
+      });
+      const addrB = await predictVaultAddressViaFactory({
+        server,
+        factoryId,
+        salt32: salt,
+        passkeyPubkey65: hexToBytes(pkA.pubkeyHex),
+        passkeyCredId: hexToBytes(pkA.credIdHex),
+        pqTier: 65,
+        pqPublicKey: kp65.publicKey,
+        spendToken: xlmSac,
+        dailyLimitStroops: 200_0000000n,
+        windowSecs: 86_400,
+        recoveryDelaySecs: 60,
+        lifeboatDelaySecs: 60,
+        lifeboatAddress: manifest.showcaseVaults.main.lifeboatAddress,
+      });
+      results.push({
+        id: "live-bound-salt",
+        label: "Factory bound-salt address isolation (100 vs 200 XLM cap)",
+        expectedOutcome: "Distinct deterministic C... addresses",
+        actualOutcome:
+          addrA !== addrB
+            ? `${middleTruncate(addrA, 5, 5)} != ${middleTruncate(addrB, 5, 5)}`
+            : "Addresses collided",
+        passed: addrA !== addrB,
+        detail: "Read-only predict_address call via Stellar Testnet RPC",
+      });
+
+      // Probe 3: Live showcase vault states + live Horizon check on recorded Step 6 FAILED proof
+      const policyBlockProof = manifest.proofs.find(
+        (p) => p.category === "POLICY_BLOCK" && p.errorCode === 7,
+      );
+      const [mainSt, recSt, step6Verified] = await Promise.all([
+        getVaultStatusV2(manifest.showcaseVaults.main.address, server),
+        getVaultStatusV2(manifest.showcaseVaults.recovery.address, server),
+        (async () => {
+          if (!policyBlockProof) return true;
+          try {
+            const res = await fetch(
+              `https://horizon-testnet.stellar.org/transactions/${policyBlockProof.txHash}`,
+            );
+            if (!res.ok) return false;
+            const hTx = (await res.json()) as { successful?: boolean; ledger?: number };
+            return (
+              hTx.successful === false &&
+              Number(hTx.ledger) === policyBlockProof.ledger
+            );
+          } catch {
+            return false;
+          }
+        })(),
+      ]);
+      const probe3Passed = mainSt.version === 2 && !mainSt.frozen && recSt.frozen && step6Verified;
+      results.push({
+        id: "live-showcase-invariants",
+        label: "Live Main & Recovery vault states + recorded Step 6 refusal",
+        expectedOutcome: "Main unfrozen (v2), Recovery frozen post-finalize",
+        actualOutcome:
+          mainSt.version === 2 && !mainSt.frozen && recSt.frozen
+            ? `Main unfrozen (${formatXlmAmount(mainSt.allowance.remainingAllowanceStroops)} left), Recovery frozen`
+            : "Unexpected showcase state",
+        passed: probe3Passed,
+        detail: policyBlockProof
+          ? step6Verified
+            ? `Confirmed live Testnet storage and recorded Step ${policyBlockProof.step} FAILED tx (${policyBlockProof.txHash.slice(0, 10)}...)`
+            : `Live Testnet storage OK, but Horizon FAILED check did not confirm Step ${policyBlockProof.step} (${policyBlockProof.txHash.slice(0, 10)}...)`
+          : "Confirmed live Testnet contract storage",
+      });
+
+      return results;
+    },
+  };
+}

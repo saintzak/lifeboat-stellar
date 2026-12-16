@@ -1,29 +1,30 @@
 {
+  "version": 2,
   "network": "testnet",
   "networkPassphrase": "Test SDF Network ; September 2015",
   "rpcUrl": "https://soroban-testnet.stellar.org",
-  "deployedAt": "2026-12-16T10:09:33.889Z",
+  "deployedAt": "2026-12-16T15:19:24.780Z",
   "deployerPublicKey": "GCAUM6L6LFLL53EF26VV3NPXY32P56PAF3HMRHFBJW3TEZSMVF3IMVQU",
   "nativeXlmSacId": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
   "contracts": {
     "mldsaVerifier": {
-      "contractId": "CCVKR3YGPUOYN4TJZA4TXJGRU3MZFFDHVE6FWQP65RGVTLFGZ6MDHRWX",
-      "wasmHash": "b900e4105b4757a26a5649d1969aa51c4867d0ab8bff818bdcb1e8e5cd9fd066",
-      "wasmBytes": 1393,
-      "uploadTx": "3d27baba829d9d32b81a8508fd989be57088b87c89bee62fea78925e8f4a9476",
-      "deployTx": "12a84b59aa406546c3389927cc3ef4fb9d9fa52c45c11ef4195707fcc8f0bcf6"
+      "contractId": "CD4R2YBEAPAZ34TRTJ33KU5M5XRAS65NAQ7NPZJPU4TARW2XAR5Y4V3J",
+      "wasmHash": "0638706d3883be647b6f4507238fb491cb31eee95f681b9f96866a8fb89e1d17",
+      "wasmBytes": 2758,
+      "uploadTx": "332ae876defd13bb9633866d4342f5ad0bbba7f156408d1ab8faa68bda25fcd5",
+      "deployTx": "25fb9145d1c4d13e3e170dc09c3ead3120d8bf797dd56d014332cfb02dbd0d92"
     },
     "lifeboatAccountWasm": {
-      "wasmHash": "e9a003d6959b7ce1131dfe533a48438bd8edeef856841a284d62a604bbc528e0",
-      "wasmBytes": 19017,
-      "uploadTx": "48c7411b198922a6d5afca147950a9fd8af2b503b8c1de4b5cbe4c560c277eda"
+      "wasmHash": "d7c75b35e9edd1a6b87df98315dd64f1e9348bcf95704a5caf7829c74edb0eea",
+      "wasmBytes": 27647,
+      "uploadTx": "8881ff42ec39dc1ac0a89f77cd5b801eb1fecf0b463e21ae2060301b265fa508"
     },
     "lifeboatFactory": {
-      "contractId": "CASCLGNUTKCE5LOKSR4NSF3EVDRBS3POTYEGNZQAM7VDJT2YK4VRXC34",
-      "wasmHash": "f564dcb2d58b08cf6055231fa5a43d374479b5c220590e8aedb0f4a6fa2eb40e",
-      "wasmBytes": 4650,
-      "uploadTx": "288b919cf68946d378aa41d90978a885fdc6769ec0852476f9f7f20574f0836f",
-      "deployTx": "67745f80f62f524836fe233d83ba23b00f643b550bc104f9295620ebbe612a25"
+      "contractId": "CBAUF2743BW743BU4KKYZ2Q3BTG3RLIRZXGD7K7PPGJ6OZ5Z6MEPRUJQ",
+      "wasmHash": "7992a94fb5a26a8e6f1a823d57168f65abe4216463cf1e9ad9852bb87de60869",
+      "wasmBytes": 9105,
+      "uploadTx": "763485ddbd55e8da44da57cef1d524b2a716e90c0962f6aa8bf48c227b314e18",
+      "deployTx": "1e259b20b519aa5f2bf8edde02162e99761170beee11538464850a72389a596f"
     }
   }
 }

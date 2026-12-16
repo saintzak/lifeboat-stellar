@@ -1,11 +1,14 @@
-use soroban_sdk::{crypto::Hash, BytesN, Env};
-
-use crate::types::{LifeboatError, WebAuthnSig};
+use lifeboat_types::{LifeboatError, OptionalBytes32, PasskeySignerV2, WebAuthnSig};
+use soroban_sdk::crypto::Hash;
+use soroban_sdk::Env;
 
 const B64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const MAX_CLIENT_DATA_BYTES: usize = 1024;
 const WEBAUTHN_FLAG_UP: u8 = 0x01;
+const WEBAUTHN_FLAG_UV: u8 = 0x04;
+const CLIENT_DATA_PREFIX: &[u8; 36] = b"{\"type\":\"webauthn.get\",\"challenge\":\"";
+const CLIENT_DATA_ORIGIN_KEY: &[u8; 12] = b"\",\"origin\":\"";
 
 pub fn encode_b64url_32(input: &[u8; 32]) -> [u8; 43] {
     let mut out = [0u8; 43];
@@ -30,22 +33,24 @@ pub fn encode_b64url_32(input: &[u8; 32]) -> [u8; 43] {
     out
 }
 
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
 pub fn verify_webauthn(
     env: &Env,
-    stored_pubkey: &BytesN<65>,
+    stored_passkey: &PasskeySignerV2,
     signature_payload: &Hash<32>,
     sig: &WebAuthnSig,
-) -> Result<(), LifeboatError> {
+) -> Result<u32, LifeboatError> {
     if sig.authenticator_data.len() < 37 {
         return Err(LifeboatError::WebAuthnAuthDataTooShort);
     }
+
+    if let OptionalBytes32::Some(expected_rp) = &stored_passkey.rp_id_hash {
+        let mut actual_rp = [0u8; 32];
+        sig.authenticator_data.slice(0..32).copy_into_slice(&mut actual_rp);
+        if actual_rp != expected_rp.to_array() {
+            return Err(LifeboatError::WebAuthnRpIdMismatch);
+        }
+    }
+
     let flags = sig
         .authenticator_data
         .get(32)
@@ -53,26 +58,38 @@ pub fn verify_webauthn(
     if (flags & WEBAUTHN_FLAG_UP) == 0 {
         return Err(LifeboatError::WebAuthnUserNotPresent);
     }
+    if stored_passkey.require_uv && (flags & WEBAUTHN_FLAG_UV) == 0 {
+        return Err(LifeboatError::WebAuthnUserNotVerified);
+    }
 
+    let mut count_bytes = [0u8; 4];
+    sig.authenticator_data
+        .slice(33..37)
+        .copy_into_slice(&mut count_bytes);
+    let incoming_sign_count = u32::from_be_bytes(count_bytes);
+    if stored_passkey.sign_count > 0 && incoming_sign_count <= stored_passkey.sign_count {
+        return Err(LifeboatError::PasskeyCloneSuspected);
+    }
+    let next_sign_count = if incoming_sign_count > stored_passkey.sign_count {
+        incoming_sign_count
+    } else {
+        stored_passkey.sign_count
+    };
+
+    // Strict W3C WebAuthn L3 JSON prefix verification: prevents JSON field injection before "type"/"challenge".
     let cd_len = sig.client_data_json.len() as usize;
-    if cd_len < 57 || cd_len > MAX_CLIENT_DATA_BYTES {
+    if cd_len < 93 || cd_len > MAX_CLIENT_DATA_BYTES {
         return Err(LifeboatError::WebAuthnChallengeMismatch);
     }
     let mut cd_buf = [0u8; MAX_CLIENT_DATA_BYTES];
     sig.client_data_json.copy_into_slice(&mut cd_buf[..cd_len]);
     let cd_slice = &cd_buf[..cd_len];
 
-    // Enforce authentication ceremony type so registration assertions cannot be replayed.
-    if !contains_subslice(cd_slice, b"\"type\":\"webauthn.get\"") {
-        return Err(LifeboatError::WebAuthnChallengeMismatch);
-    }
-
-    let challenge_b64 = encode_b64url_32(&signature_payload.to_array());
-    let mut needle = [0u8; 57];
-    needle[..13].copy_from_slice(b"\"challenge\":\"");
-    needle[13..56].copy_from_slice(&challenge_b64);
-    needle[56] = b'"';
-    if !contains_subslice(cd_slice, &needle) {
+    let expected_challenge = encode_b64url_32(&signature_payload.to_array());
+    if &cd_slice[0..36] != CLIENT_DATA_PREFIX
+        || &cd_slice[36..79] != &expected_challenge
+        || &cd_slice[79..91] != CLIENT_DATA_ORIGIN_KEY
+    {
         return Err(LifeboatError::WebAuthnChallengeMismatch);
     }
 
@@ -82,6 +99,6 @@ pub fn verify_webauthn(
     let digest = env.crypto().sha256(&signed_msg);
 
     env.crypto()
-        .secp256r1_verify(stored_pubkey, &digest, &sig.signature);
-    Ok(())
+        .secp256r1_verify(&stored_passkey.pubkey, &digest, &sig.signature);
+    Ok(next_sign_count)
 }

@@ -15,7 +15,6 @@ import {
   createRpcServer,
   ensureFundedTestnetKeypair,
   nativeXlmSacId,
-  submitStandardInvocation,
 } from "../src/lib/soroban/lifeboatClient.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -56,7 +55,7 @@ async function sendHostOp(server, signer, op) {
   if (sent.status === "ERROR") {
     throw new Error(`Send failed: ${JSON.stringify(sent.errorResult)}`);
   }
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 35; i++) {
     const tx = await server.getTransaction(sent.hash);
     if (tx.status === rpc.Api.GetTransactionStatus.SUCCESS) {
       return {
@@ -93,7 +92,7 @@ async function main() {
   const accountWasm = readWasm("lifeboat_account.wasm");
   const factoryWasm = readWasm("lifeboat_factory.wasm");
 
-  console.log("Uploading mldsa_verifier.wasm...");
+  console.log("Uploading mldsa_verifier.wasm v2...");
   const upVerifier = await sendHostOp(
     server,
     deployer,
@@ -110,23 +109,22 @@ async function main() {
     }),
   );
   const verifierId = String(deployVerifier.returnValue);
-  console.log("Deployed mldsa-verifier:", verifierId, "tx:", deployVerifier.hash);
+  console.log("Deployed mldsa-verifier v2:", verifierId, "tx:", deployVerifier.hash);
 
-  console.log("Uploading lifeboat_account.wasm...");
+  console.log("Uploading lifeboat_account.wasm v2...");
   const upAccount = await sendHostOp(
     server,
     deployer,
     Operation.uploadContractWasm({ wasm: accountWasm.bytes }),
   );
-  console.log("Uploaded account WASM:", accountWasm.sha256Hex, "tx:", upAccount.hash);
+  console.log("Uploaded account WASM v2:", accountWasm.sha256Hex, "tx:", upAccount.hash);
 
-  console.log("Uploading lifeboat_factory.wasm...");
+  console.log("Uploading lifeboat_factory.wasm v2...");
   const upFactory = await sendHostOp(
     server,
     deployer,
     Operation.uploadContractWasm({ wasm: factoryWasm.bytes }),
   );
-  const xlmSac = nativeXlmSacId();
   const deployFactory = await sendHostOp(
     server,
     deployer,
@@ -136,28 +134,20 @@ async function main() {
       salt: randomBytes(32),
       constructorArgs: [
         xdr.ScVal.scvBytes(Buffer.from(accountWasm.sha256Hex, "hex")),
-        Address.fromString(xlmSac).toScVal(),
       ],
     }),
   );
   const factoryId = String(deployFactory.returnValue);
-  console.log("Deployed lifeboat-factory:", factoryId, "tx:", deployFactory.hash);
-
-  await submitStandardInvocation({
-    server,
-    feePayer: deployer,
-    contractId: factoryId,
-    method: "extend_factory_ttl",
-    args: [],
-  });
+  console.log("Deployed lifeboat-factory v2:", factoryId, "tx:", deployFactory.hash);
 
   const manifest = {
+    version: 2,
     network: "testnet",
     networkPassphrase: Networks.TESTNET,
     rpcUrl: "https://soroban-testnet.stellar.org",
     deployedAt: new Date().toISOString(),
     deployerPublicKey: deployer.publicKey(),
-    nativeXlmSacId: xlmSac,
+    nativeXlmSacId: nativeXlmSacId(),
     contracts: {
       mldsaVerifier: {
         contractId: verifierId,
@@ -181,11 +171,10 @@ async function main() {
     },
   };
 
-  for (const dir of [resolve(ROOT, "deployments"), resolve(ROOT, "src", "deployments")]) {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(resolve(dir, "testnet.json"), JSON.stringify(manifest, null, 2));
-  }
-  console.log("Saved deployments/testnet.json and src/deployments/testnet.json");
+  const outDir = resolve(ROOT, "src", "deployments");
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(resolve(outDir, "testnet.json"), JSON.stringify(manifest, null, 2));
+  console.log("Saved src/deployments/testnet.json");
 }
 
 main().catch((err) => {

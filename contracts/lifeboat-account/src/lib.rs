@@ -1,19 +1,26 @@
 #![no_std]
+mod allowance;
+mod lifeboat;
 mod policy;
-pub mod types;
+mod recovery;
+pub mod types {
+    pub use lifeboat_types::*;
+}
 mod webauthn;
 
+use allowance::{rolling_spent, sync_tracker};
+use lifeboat::{validate_sweep_tokens};
+use policy::{classify_auth_contexts, AuthRequirement};
 use soroban_sdk::{
     auth::{Context, CustomAccountInterface},
     contract, contractimpl,
     crypto::Hash,
-    Bytes, BytesN, Env, Vec,
+    Address, Bytes, BytesN, Env, Vec,
 };
-
-use policy::{classify_auth_contexts, effective_tracker, AuthRequirement};
 use types::{
-    AccountConfig, AccountStatus, DataKey, LifeboatError, LifeboatSignature, PasskeyAuth,
-    PasskeySigner, PendingRecovery, PqAuth, PqPublicKey, RecoveryState, SpendTracker, AUTH_CONTEXT,
+    pq_key_digest, validate_passkey_signer, validate_policy_config, AccountStatusV2, DataKey,
+    LifeboatError, LifeboatPendingState, LifeboatSignatureV2, PasskeyAuth, PasskeySignerV2,
+    PolicyConfigV2, PqAuthV2, PqPublicKeyV2, RecoveryStateV2, RollingSpendTracker, AUTH_CONTEXT,
     INSTANCE_TTL_EXTEND_TO, INSTANCE_TTL_THRESHOLD,
 };
 use webauthn::verify_webauthn;
@@ -27,75 +34,51 @@ fn extend_ttl(env: &Env) {
         .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
 }
 
-fn validate_passkey(passkey: &PasskeySigner) -> Result<(), LifeboatError> {
-    if passkey.pubkey.get(0) != Some(0x04) {
-        return Err(LifeboatError::InvalidPasskeyFormat);
-    }
-    if passkey.cred_id.is_empty() || passkey.cred_id.len() > 256 {
-        return Err(LifeboatError::InvalidPasskeyFormat);
-    }
-    Ok(())
-}
-
-fn validate_config(cfg: &AccountConfig) -> Result<(), LifeboatError> {
-    if cfg.daily_limit < 0
-        || cfg.window_secs < 60
-        || cfg.recovery_delay_secs < 10
-        || cfg.guardian_cooldown_secs < 10
-    {
-        return Err(LifeboatError::InvalidConfig);
-    }
-    Ok(())
-}
-
-fn pq_key_digest(env: &Env, pq_key: &PqPublicKey) -> (u32, BytesN<32>) {
-    match pq_key {
-        PqPublicKey::Dsa44(pk) => {
-            let mut b = Bytes::new(env);
-            b.extend_from_array(&pk.to_array());
-            (44, env.crypto().sha256(&b).into())
-        }
-        PqPublicKey::Dsa65(pk) => {
-            let mut b = Bytes::new(env);
-            b.extend_from_array(&pk.to_array());
-            (65, env.crypto().sha256(&b).into())
+fn require_passkey(
+    env: &Env,
+    stored_passkey: &PasskeySignerV2,
+    signature_payload: &Hash<32>,
+    auth: &PasskeyAuth,
+) -> Result<u32, LifeboatError> {
+    match auth {
+        PasskeyAuth::None => Err(LifeboatError::MissingPasskeySig),
+        PasskeyAuth::WebAuthn(sig) => {
+            verify_webauthn(env, stored_passkey, signature_payload, sig)
         }
     }
 }
 
 fn verify_pq(
     env: &Env,
-    stored_pq: &PqPublicKey,
+    stored_pq: &PqPublicKeyV2,
     signature_payload: &Hash<32>,
-    auth: &PqAuth,
+    auth: &PqAuthV2,
+    missing_err: LifeboatError,
 ) -> Result<(), LifeboatError> {
     let msg = Bytes::from_array(env, &signature_payload.to_array());
     let ctx = Bytes::from_slice(env, AUTH_CONTEXT);
     match (stored_pq, auth) {
-        (_, PqAuth::None) => Err(LifeboatError::QuantumCoSignRequired),
-        (PqPublicKey::Dsa44(pk), PqAuth::Dsa44(s)) => {
+        (_, PqAuthV2::None) => Err(missing_err),
+        (PqPublicKeyV2::Dsa44(pk), PqAuthV2::Dsa44(s)) => {
             env.crypto().ml_dsa_44_verify(pk, &msg, s, &ctx);
             Ok(())
         }
-        (PqPublicKey::Dsa65(pk), PqAuth::Dsa65(s)) => {
+        (PqPublicKeyV2::Dsa65(pk), PqAuthV2::Dsa65(s)) => {
             env.crypto().ml_dsa_65_verify(pk, &msg, s, &ctx);
+            Ok(())
+        }
+        (PqPublicKeyV2::Dsa87(pk), PqAuthV2::Dsa87(s)) => {
+            env.crypto().ml_dsa_87_verify(pk, &msg, s, &ctx);
             Ok(())
         }
         _ => Err(LifeboatError::PqTierMismatch),
     }
 }
 
-fn require_passkey(
-    env: &Env,
-    stored_passkey: &PasskeySigner,
-    signature_payload: &Hash<32>,
-    auth: &PasskeyAuth,
-) -> Result<(), LifeboatError> {
-    match auth {
-        PasskeyAuth::None => Err(LifeboatError::MissingPasskeySig),
-        PasskeyAuth::WebAuthn(sig) => {
-            verify_webauthn(env, &stored_passkey.pubkey, signature_payload, sig)
-        }
+fn update_passkey_sign_count(env: &Env, passkey: &mut PasskeySignerV2, next_count: u32) {
+    if next_count > passkey.sign_count {
+        passkey.sign_count = next_count;
+        env.storage().instance().set(&DataKey::Passkey, passkey);
     }
 }
 
@@ -103,212 +86,321 @@ fn require_passkey(
 impl LifeboatAccount {
     pub fn __constructor(
         env: Env,
-        passkey: PasskeySigner,
-        pq_pubkey: PqPublicKey,
-        config: AccountConfig,
+        passkey: PasskeySignerV2,
+        pq_key: PqPublicKeyV2,
+        policy: PolicyConfigV2,
+        lifeboat_address: Address,
+        sweep_tokens: Vec<Address>,
     ) -> Result<(), LifeboatError> {
-        validate_passkey(&passkey)?;
-        validate_config(&config)?;
-
+        validate_passkey_signer(&passkey)?;
+        let bucket_secs = validate_policy_config(&policy)?;
+        if lifeboat_address == env.current_contract_address() {
+            return Err(LifeboatError::InvalidLifeboatAddress);
+        }
+        let clean_sweep = validate_sweep_tokens(&sweep_tokens)?;
+        let (_, pq_sha256) = pq_key_digest(&env, &pq_key);
         let now = env.ledger().timestamp();
-        let store = env.storage().instance();
-        store.set(&DataKey::Passkey, &passkey);
-        store.set(&DataKey::PqKey, &pq_pubkey);
-        store.set(&DataKey::Config, &config);
-        store.set(
-            &DataKey::SpendTracker,
-            &SpendTracker {
-                window_start: now,
-                spent_in_window: 0,
-            },
-        );
-        store.set(&DataKey::CooldownUntil, &0u64);
+        let tracker = allowance::empty_tracker(&env, bucket_secs, now);
+
+        let st = env.storage().instance();
+        st.set(&DataKey::Passkey, &passkey);
+        st.set(&DataKey::PqKey, &pq_key);
+        st.set(&DataKey::PqSha256, &pq_sha256);
+        st.set(&DataKey::Policy, &policy);
+        st.set(&DataKey::SpendTracker, &tracker);
+        st.set(&DataKey::Frozen, &false);
+        st.set(&DataKey::Recovery, &RecoveryStateV2::None);
+        st.set(&DataKey::Lifeboat, &lifeboat_address);
+        st.set(&DataKey::PendingLifeboat, &LifeboatPendingState::None);
+        st.set(&DataKey::SweepTokens, &clean_sweep);
         extend_ttl(&env);
         Ok(())
     }
 
-    pub fn initiate_recovery(
-        env: Env,
-        new_passkey: PasskeySigner,
-    ) -> Result<PendingRecovery, LifeboatError> {
+    pub fn freeze(env: Env) -> Result<(), LifeboatError> {
         env.current_contract_address().require_auth();
-        validate_passkey(&new_passkey)?;
-
-        let store = env.storage().instance();
-        if store.has(&DataKey::PendingRecovery) {
-            return Err(LifeboatError::RecoveryAlreadyPending);
-        }
-        let now = env.ledger().timestamp();
-        let cooldown_until: u64 = store.get(&DataKey::CooldownUntil).unwrap_or(0);
-        if now < cooldown_until {
-            return Err(LifeboatError::RecoveryInCooldown);
-        }
-        let cfg: AccountConfig = store.get(&DataKey::Config).unwrap();
-        let pending = PendingRecovery {
-            new_passkey,
-            initiated_at: now,
-            eta_timestamp: now.saturating_add(cfg.recovery_delay_secs),
-        };
-        store.set(&DataKey::PendingRecovery, &pending);
+        lifeboat::set_frozen(&env, true);
         extend_ttl(&env);
-        Ok(pending)
+        Ok(())
     }
 
-    pub fn cancel_recovery(env: Env) -> Result<u64, LifeboatError> {
+    pub fn unfreeze(env: Env) -> Result<(), LifeboatError> {
         env.current_contract_address().require_auth();
-
-        let store = env.storage().instance();
-        if !store.has(&DataKey::PendingRecovery) {
-            return Err(LifeboatError::NoPendingRecovery);
-        }
-        let cfg: AccountConfig = store.get(&DataKey::Config).unwrap();
-        let now = env.ledger().timestamp();
-        let cooldown_until = now.saturating_add(cfg.guardian_cooldown_secs);
-
-        store.remove(&DataKey::PendingRecovery);
-        store.set(&DataKey::CooldownUntil, &cooldown_until);
+        lifeboat::set_frozen(&env, false);
         extend_ttl(&env);
-        Ok(cooldown_until)
+        Ok(())
     }
 
-    pub fn finalize_recovery(env: Env) -> Result<PasskeySigner, LifeboatError> {
-        let store = env.storage().instance();
-        let pending: PendingRecovery = store
-            .get(&DataKey::PendingRecovery)
-            .ok_or(LifeboatError::NoPendingRecovery)?;
-        let now = env.ledger().timestamp();
-        if now < pending.eta_timestamp {
-            return Err(LifeboatError::RecoveryTimelockActive);
-        }
-        let replacement = pending.new_passkey;
-        store.set(&DataKey::Passkey, &replacement);
-        store.remove(&DataKey::PendingRecovery);
-        store.set(
-            &DataKey::SpendTracker,
-            &SpendTracker {
-                window_start: now,
-                spent_in_window: 0,
-            },
-        );
+    pub fn evacuate(env: Env) -> Result<Vec<(Address, i128)>, LifeboatError> {
+        env.current_contract_address().require_auth();
+        let res = lifeboat::evacuate(&env)?;
         extend_ttl(&env);
-        Ok(replacement)
+        Ok(res)
+    }
+
+    pub fn initiate_recovery(env: Env, new_passkey: PasskeySignerV2) -> Result<(), LifeboatError> {
+        env.current_contract_address().require_auth();
+        recovery::initiate_recovery(&env, new_passkey)?;
+        extend_ttl(&env);
+        Ok(())
+    }
+
+    pub fn veto_recovery(env: Env) -> Result<(), LifeboatError> {
+        env.current_contract_address().require_auth();
+        recovery::veto_recovery(&env)?;
+        extend_ttl(&env);
+        Ok(())
+    }
+
+    pub fn finalize_recovery(env: Env) -> Result<(), LifeboatError> {
+        recovery::finalize_recovery(&env)?;
+        extend_ttl(&env);
+        Ok(())
+    }
+
+    pub fn rotate_passkey(env: Env, new_passkey: PasskeySignerV2) -> Result<(), LifeboatError> {
+        env.current_contract_address().require_auth();
+        recovery::rotate_passkey(&env, new_passkey)?;
+        extend_ttl(&env);
+        Ok(())
+    }
+
+    pub fn rotate_offline_key(env: Env, new_pq_key: PqPublicKeyV2) -> Result<(), LifeboatError> {
+        env.current_contract_address().require_auth();
+        recovery::rotate_offline_key(&env, new_pq_key)?;
+        extend_ttl(&env);
+        Ok(())
     }
 
     pub fn update_policy(
         env: Env,
         daily_limit: i128,
+        window_secs: u64,
         recovery_delay_secs: u64,
-        guardian_cooldown_secs: u64,
-    ) -> Result<AccountConfig, LifeboatError> {
+        lifeboat_delay_secs: u64,
+    ) -> Result<(), LifeboatError> {
         env.current_contract_address().require_auth();
-        let store = env.storage().instance();
-        let mut cfg: AccountConfig = store.get(&DataKey::Config).unwrap();
-        cfg.daily_limit = daily_limit;
-        cfg.recovery_delay_secs = recovery_delay_secs;
-        cfg.guardian_cooldown_secs = guardian_cooldown_secs;
-        validate_config(&cfg)?;
-        store.set(&DataKey::Config, &cfg);
-        extend_ttl(&env);
-        Ok(cfg)
-    }
-
-    pub fn rotate_pq_key(env: Env, new_pq_pubkey: PqPublicKey) -> Result<(), LifeboatError> {
-        env.current_contract_address().require_auth();
-        env.storage().instance().set(&DataKey::PqKey, &new_pq_pubkey);
+        let current: PolicyConfigV2 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Policy)
+            .ok_or(LifeboatError::InvalidConfig)?;
+        let updated = PolicyConfigV2 {
+            spend_token: current.spend_token,
+            daily_limit,
+            window_secs,
+            recovery_delay_secs,
+            lifeboat_delay_secs,
+        };
+        let new_bucket_secs = validate_policy_config(&updated)?;
+        if updated.window_secs != current.window_secs {
+            let tracker = allowance::empty_tracker(&env, new_bucket_secs, env.ledger().timestamp());
+            env.storage().instance().set(&DataKey::SpendTracker, &tracker);
+        }
+        env.storage().instance().set(&DataKey::Policy, &updated);
         extend_ttl(&env);
         Ok(())
     }
 
-    pub fn extend_account_ttl(env: Env) {
+    pub fn set_sweep_tokens(env: Env, sweep_tokens: Vec<Address>) -> Result<(), LifeboatError> {
+        env.current_contract_address().require_auth();
+        let clean = validate_sweep_tokens(&sweep_tokens)?;
+        env.storage().instance().set(&DataKey::SweepTokens, &clean);
         extend_ttl(&env);
+        Ok(())
     }
 
-    pub fn get_status(env: Env) -> AccountStatus {
-        let store = env.storage().instance();
-        let passkey: PasskeySigner = store.get(&DataKey::Passkey).unwrap();
-        let pq_key: PqPublicKey = store.get(&DataKey::PqKey).unwrap();
-        let config: AccountConfig = store.get(&DataKey::Config).unwrap();
-        let tracker: SpendTracker = store.get(&DataKey::SpendTracker).unwrap();
-        let recovery = match store.get::<_, PendingRecovery>(&DataKey::PendingRecovery) {
-            Some(p) => RecoveryState::Pending(p),
-            None => RecoveryState::None,
+    pub fn propose_lifeboat(env: Env, new_lifeboat: Address) -> Result<(), LifeboatError> {
+        env.current_contract_address().require_auth();
+        lifeboat::propose_lifeboat(&env, new_lifeboat)?;
+        extend_ttl(&env);
+        Ok(())
+    }
+
+    pub fn cancel_lifeboat_change(env: Env) -> Result<(), LifeboatError> {
+        env.current_contract_address().require_auth();
+        lifeboat::cancel_lifeboat_change(&env)?;
+        extend_ttl(&env);
+        Ok(())
+    }
+
+    pub fn apply_lifeboat_change(env: Env) -> Result<(), LifeboatError> {
+        lifeboat::apply_lifeboat_change(&env)?;
+        extend_ttl(&env);
+        Ok(())
+    }
+
+    pub fn get_status(env: Env) -> Result<AccountStatusV2, LifeboatError> {
+        let st = env.storage().instance();
+        let passkey: PasskeySignerV2 = st
+            .get(&DataKey::Passkey)
+            .ok_or(LifeboatError::InvalidConfig)?;
+        let pq_key: PqPublicKeyV2 = st.get(&DataKey::PqKey).ok_or(LifeboatError::InvalidConfig)?;
+        let pq_sha256: BytesN<32> = st
+            .get(&DataKey::PqSha256)
+            .ok_or(LifeboatError::InvalidConfig)?;
+        let policy: PolicyConfigV2 = st
+            .get(&DataKey::Policy)
+            .ok_or(LifeboatError::InvalidConfig)?;
+        let bucket_secs = policy.window_secs / 24;
+        let raw_tracker: RollingSpendTracker = st
+            .get(&DataKey::SpendTracker)
+            .unwrap_or_else(|| allowance::empty_tracker(&env, bucket_secs, env.ledger().timestamp()));
+        let active_tracker = sync_tracker(&env, &raw_tracker, bucket_secs, env.ledger().timestamp());
+        let spent_rolling = rolling_spent(&active_tracker)?;
+        let remaining_allowance = if policy.daily_limit > spent_rolling {
+            policy.daily_limit - spent_rolling
+        } else {
+            0
         };
-        let recovery_cooldown_until: u64 = store.get(&DataKey::CooldownUntil).unwrap_or(0);
+        let frozen: bool = st.get(&DataKey::Frozen).unwrap_or(false);
+        let recovery: RecoveryStateV2 = st.get(&DataKey::Recovery).unwrap_or(RecoveryStateV2::None);
+        let lifeboat_address: Address = st
+            .get(&DataKey::Lifeboat)
+            .ok_or(LifeboatError::InvalidConfig)?;
+        let pending_lifeboat: LifeboatPendingState = st
+            .get(&DataKey::PendingLifeboat)
+            .unwrap_or(LifeboatPendingState::None);
+        let sweep_tokens: Vec<Address> = st
+            .get(&DataKey::SweepTokens)
+            .unwrap_or_else(|| Vec::new(&env));
 
-        let now = env.ledger().timestamp();
-        let active_tracker = effective_tracker(&tracker, &config, now);
-        let remaining = (config.daily_limit - active_tracker.spent_in_window).max(0);
-        let window_resets_at = active_tracker.window_start.saturating_add(config.window_secs);
-        let (pq_tier, pq_pubkey_sha256) = pq_key_digest(&env, &pq_key);
+        let (pq_tier, _) = pq_key_digest(&env, &pq_key);
+        extend_ttl(&env);
 
-        AccountStatus {
+        Ok(AccountStatusV2 {
+            version: 2,
             passkey,
             pq_tier,
-            pq_pubkey_sha256,
-            config,
-            spent_in_window: active_tracker.spent_in_window,
-            remaining_daily_allowance: remaining,
-            window_resets_at,
+            pq_pubkey_sha256: pq_sha256,
+            policy,
+            bucket_secs,
+            head_bucket: active_tracker.head_bucket,
+            buckets: active_tracker.buckets,
+            spent_rolling,
+            remaining_allowance,
+            frozen,
             recovery,
-            recovery_cooldown_until,
-        }
+            lifeboat_address,
+            pending_lifeboat,
+            sweep_tokens,
+        })
     }
 }
 
 #[contractimpl]
 impl CustomAccountInterface for LifeboatAccount {
-    type Signature = LifeboatSignature;
+    type Signature = LifeboatSignatureV2;
     type Error = LifeboatError;
 
     fn __check_auth(
         env: Env,
         signature_payload: Hash<32>,
-        signatures: Self::Signature,
+        signatures: LifeboatSignatureV2,
         auth_contexts: Vec<Context>,
-    ) -> Result<(), Self::Error> {
-        let store = env.storage().instance();
-        let passkey: PasskeySigner = store.get(&DataKey::Passkey).unwrap();
-        let pq_key: PqPublicKey = store.get(&DataKey::PqKey).unwrap();
-        let config: AccountConfig = store.get(&DataKey::Config).unwrap();
-        let tracker: SpendTracker = store.get(&DataKey::SpendTracker).unwrap();
-        let cooldown_until: u64 = store.get(&DataKey::CooldownUntil).unwrap_or(0);
+    ) -> Result<(), LifeboatError> {
+        let st = env.storage().instance();
+        let mut passkey: PasskeySignerV2 = st
+            .get(&DataKey::Passkey)
+            .ok_or(LifeboatError::InvalidConfig)?;
+        let pq_key: PqPublicKeyV2 = st.get(&DataKey::PqKey).ok_or(LifeboatError::InvalidConfig)?;
+        let policy: PolicyConfigV2 = st
+            .get(&DataKey::Policy)
+            .ok_or(LifeboatError::InvalidConfig)?;
+        let bucket_secs = policy.window_secs / 24;
         let now = env.ledger().timestamp();
+        let tracker: RollingSpendTracker = st
+            .get(&DataKey::SpendTracker)
+            .unwrap_or_else(|| allowance::empty_tracker(&env, bucket_secs, now));
+        let frozen: bool = st.get(&DataKey::Frozen).unwrap_or(false);
 
+        let has_pq_auth = !matches!(signatures.pq, PqAuthV2::None);
         let requirement = classify_auth_contexts(
             &env,
             &env.current_contract_address(),
-            &config,
+            &policy,
+            bucket_secs,
             &tracker,
-            cooldown_until,
+            frozen,
             now,
             &auth_contexts,
+            has_pq_auth,
         )?;
 
         match requirement {
-            AuthRequirement::PasskeyOnly { new_spent_in_window } => {
-                require_passkey(&env, &passkey, &signature_payload, &signatures.passkey)?;
-                if let Some((window_start, spent_in_window)) = new_spent_in_window {
-                    store.set(
-                        &DataKey::SpendTracker,
-                        &SpendTracker {
-                            window_start,
-                            spent_in_window,
-                        },
-                    );
-                }
-            }
-            AuthRequirement::PqOnlyRecovery => {
-                verify_pq(&env, &pq_key, &signature_payload, &signatures.pq)?;
-            }
-            AuthRequirement::DualPasskeyAndPq => {
-                if matches!(signatures.passkey, PasskeyAuth::None) {
+            AuthRequirement::EitherPasskeyOrPq => {
+                let has_passkey = !matches!(signatures.passkey, PasskeyAuth::None);
+                if !has_passkey && !has_pq_auth {
                     return Err(LifeboatError::MissingPasskeySig);
                 }
-                if matches!(signatures.pq, PqAuth::None) {
-                    return Err(LifeboatError::QuantumCoSignRequired);
+                if has_passkey {
+                    let next_sc = require_passkey(&env, &passkey, &signature_payload, &signatures.passkey)?;
+                    update_passkey_sign_count(&env, &mut passkey, next_sc);
                 }
-                require_passkey(&env, &passkey, &signature_payload, &signatures.passkey)?;
-                verify_pq(&env, &pq_key, &signature_payload, &signatures.pq)?;
+                if has_pq_auth {
+                    verify_pq(
+                        &env,
+                        &pq_key,
+                        &signature_payload,
+                        &signatures.pq,
+                        LifeboatError::QuantumCoSignRequired,
+                    )?;
+                }
+            }
+            AuthRequirement::PasskeyRequired => {
+                let next_sc = require_passkey(&env, &passkey, &signature_payload, &signatures.passkey)?;
+                if has_pq_auth {
+                    verify_pq(
+                        &env,
+                        &pq_key,
+                        &signature_payload,
+                        &signatures.pq,
+                        LifeboatError::QuantumCoSignRequired,
+                    )?;
+                }
+                update_passkey_sign_count(&env, &mut passkey, next_sc);
+            }
+            AuthRequirement::PqRequired => {
+                verify_pq(
+                    &env,
+                    &pq_key,
+                    &signature_payload,
+                    &signatures.pq,
+                    LifeboatError::QuantumCoSignRequired,
+                )?;
+                if !matches!(signatures.passkey, PasskeyAuth::None) {
+                    let next_sc = require_passkey(&env, &passkey, &signature_payload, &signatures.passkey)?;
+                    update_passkey_sign_count(&env, &mut passkey, next_sc);
+                }
+            }
+            AuthRequirement::DualPasskeyAndPq => {
+                let next_sc = require_passkey(&env, &passkey, &signature_payload, &signatures.passkey)?;
+                verify_pq(
+                    &env,
+                    &pq_key,
+                    &signature_payload,
+                    &signatures.pq,
+                    LifeboatError::QuantumCoSignRequired,
+                )?;
+                update_passkey_sign_count(&env, &mut passkey, next_sc);
+            }
+            AuthRequirement::FrozenRequiresDual => {
+                let next_sc = require_passkey(&env, &passkey, &signature_payload, &signatures.passkey)?;
+                verify_pq(
+                    &env,
+                    &pq_key,
+                    &signature_payload,
+                    &signatures.pq,
+                    LifeboatError::PasskeyFrozen,
+                )?;
+                update_passkey_sign_count(&env, &mut passkey, next_sc);
+            }
+            AuthRequirement::PasskeyWithinAllowance { new_tracker } => {
+                let next_sc = require_passkey(&env, &passkey, &signature_payload, &signatures.passkey)?;
+                update_passkey_sign_count(&env, &mut passkey, next_sc);
+                env.storage()
+                    .instance()
+                    .set(&DataKey::SpendTracker, &new_tracker);
             }
         }
 
