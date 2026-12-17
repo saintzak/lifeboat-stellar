@@ -293,7 +293,7 @@ export function VaultScreen({
 
   return (
     <div className="mx-auto max-w-[1200px] px-4 py-6 sm:px-6 lg:px-8">
-      {/* Honest banner distinguishing simulated Stage-1 preview vs live Testnet */}
+      {/* Status banner separating simulated offline preview from live Testnet */}
       {snapshot.isDemo && (
         <div
           className="mb-5 border-b pb-3 text-[13px]"
@@ -301,7 +301,7 @@ export function VaultScreen({
         >
           {isMock ? (
             <>
-              Simulated preview, no Testnet calls. Explore the two-key ledger or open{" "}
+              Simulated offline preview, no Testnet calls. Explore the two-key ledger, open{" "}
               <a
                 href="#/inspector"
                 onClick={(e) => {
@@ -312,10 +312,26 @@ export function VaultScreen({
               >
                 Protocol inspector
               </a>
+              , or{" "}
+              <a
+                href="./#/"
+                className="underline underline-offset-2 hover:text-[var(--ink)]"
+              >
+                switch to live Testnet
+              </a>
               .
             </>
           ) : (
-            "Live demo vault on Stellar Testnet. Read directly from Soroban contract storage."
+            <>
+              Live demo vault on Stellar Testnet. Read directly from Soroban contract storage.{" "}
+              <a
+                href="?preview=mock#/"
+                className="underline underline-offset-2 hover:text-[var(--ink)]"
+              >
+                Open interactive offline preview
+              </a>
+              .
+            </>
           )}
         </div>
       )}
@@ -974,7 +990,7 @@ export function VaultScreen({
         </section>
       </div>
 
-      {/* Safety Strip — 3 Uniform Ruled Rows */}
+      {/* Safety Strip: 3 Uniform Ruled Rows */}
       <section className="mt-10 border-t border-[var(--rule-strong)] pt-6">
         <h2 className="font-ledger-serif text-[22px] font-semibold text-[var(--ink)]">Safety</h2>
         <p className="mt-1 text-[13px] text-[var(--ink-2)]">
@@ -1499,7 +1515,7 @@ export function VaultScreen({
 
       <SheetModal
         open={safetySheet?.kind === "abandon_ship"}
-        title="Abandon ship — evacuate all funds"
+        title="Abandon ship: evacuate all funds"
         onClose={() => setSafetySheet(null)}
       >
         <div className="space-y-4 text-[14px] text-[var(--ink-2)]">

@@ -1107,6 +1107,7 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
           try {
             const res = await fetch(
               `https://horizon-testnet.stellar.org/transactions/${policyBlockProof.txHash}`,
+              { signal: AbortSignal.timeout(12_000) },
             );
             if (!res.ok) return false;
             const hTx = (await res.json()) as { successful?: boolean; ledger?: number };

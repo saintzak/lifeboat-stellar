@@ -1,4 +1,4 @@
-# Lifeboat v2 Specification — Protocol & Interface Contract
+# Lifeboat v2 Specification: Protocol & Interface Contract
 
 > Frozen on Day 0 prior to Frontend v2 and Backend v2 implementation so UI screens, TypeScript domain tests, Rust matrix tests, and Soroban contracts share one exact source of truth.
 
@@ -16,7 +16,7 @@
 - `AUTH_CONTEXT`: `"lifeboat:auth:v2"`
 - `ALLOWANCE_BUCKETS`: `25` (`bucket_secs = window_secs / 24`, requiring `window_secs >= 240` and `window_secs % 24 == 0`)
 - `MAX_SWEEP_TOKENS`: `8`
-- Storage layout: Single Soroban `instance()` storage record (`~3–4 KB` total) so vault state archives and restores atomically without split-ledger inconsistency.
+- Storage layout: Single Soroban `instance()` storage record (`~3-4 KB` total) so vault state archives and restores atomically without split-ledger inconsistency.
 
 ## 3. Canonical Status View (`AccountStatusV2`)
 

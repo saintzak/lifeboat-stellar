@@ -18,16 +18,21 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
 
   const [probes, setProbes] = useState<ProbeResult[] | null>(null);
   const [runningProbes, setRunningProbes] = useState(false);
+  const [probeError, setProbeError] = useState<string | null>(null);
   const [proofFilter, setProofFilter] = useState<"ALL" | "ON_CHAIN_TX" | "POLICY_BLOCK">("ALL");
 
   const [saltPreview, setSaltPreview] = useState("00112233445566778899aabbccddeeff");
   const [predictedAddr, setPredictedAddr] = useState<string | null>(null);
+  const [predictError, setPredictError] = useState<string | null>(null);
 
   const handleRunProbes = async () => {
     setRunningProbes(true);
+    setProbeError(null);
     try {
       const results = await adapter.runInspectorProbes();
       setProbes(results);
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunningProbes(false);
     }
@@ -35,16 +40,22 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
 
   const handlePredict = async (nextSalt: string) => {
     setSaltPreview(nextSalt);
-    const addr = await adapter.predictFactoryAddress({
-      saltHex: nextSalt || "00",
-      passkeyPubkeyHex: snapshot.status.passkey.pubkeyHex,
-      pqTier: snapshot.status.offlineKey.tier,
-      pqPubkeyHex: snapshot.status.offlineKey.pubkeySha256Hex,
-      dailyLimitStroops: snapshot.status.policy.dailyLimitStroops,
-      windowSecs: snapshot.status.policy.windowSecs,
-      lifeboatAddress: snapshot.status.lifeboat.address,
-    });
-    setPredictedAddr(addr);
+    setPredictError(null);
+    try {
+      const addr = await adapter.predictFactoryAddress({
+        saltHex: nextSalt || "00",
+        passkeyPubkeyHex: snapshot.status.passkey.pubkeyHex,
+        pqTier: snapshot.status.offlineKey.tier,
+        pqPubkeyHex: snapshot.status.offlineKey.pubkeySha256Hex,
+        dailyLimitStroops: snapshot.status.policy.dailyLimitStroops,
+        windowSecs: snapshot.status.policy.windowSecs,
+        lifeboatAddress: snapshot.status.lifeboat.address,
+      });
+      setPredictedAddr(addr);
+    } catch (err) {
+      setPredictedAddr(null);
+      setPredictError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const filteredProofs = manifest.proofs.filter((p) =>
@@ -91,6 +102,28 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
             </span>
           </button>
         </section>
+
+        {/* Probe Error */}
+        {probeError && (
+          <section
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 p-4 text-[13px]"
+            style={{
+              backgroundColor: "var(--engine-surface)",
+              border: "1px solid var(--engine-refused)",
+              color: "var(--engine-refused)",
+            }}
+          >
+            <span>Live probe check failed: {probeError}</span>
+            <a
+              href="?preview=mock#/inspector"
+              className="font-medium underline underline-offset-2"
+              style={{ color: "var(--engine-ink)" }}
+            >
+              Try simulated probes offline
+            </a>
+          </section>
+        )}
 
         {/* Probe Output */}
         {probes && (
@@ -241,6 +274,11 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
               </div>
             )}
           </div>
+          {predictError && (
+            <p className="mt-2 text-[12px]" style={{ color: "var(--engine-refused)" }}>
+              Address prediction failed: {predictError}
+            </p>
+          )}
         </section>
 
         {/* Single-Source Policy Matrix */}

@@ -36,7 +36,7 @@ export function BulkheadGauge({
 
   return (
     <div className="space-y-2.5">
-      {/* Bar — clean instrument surface, zero crowded text inside */}
+      {/* Clean instrument bar with no crowded text inside */}
       <div className="relative flex h-9 w-full items-stretch border border-[var(--rule-strong)] bg-[var(--paper-raised)]">
         {/* Daily Passkey Compartment (28% fixed schematic width): Navy fill = remaining you can still send */}
         <div

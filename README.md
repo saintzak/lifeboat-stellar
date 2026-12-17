@@ -10,9 +10,11 @@ Lifeboat splits custody across two unequal authority compartments separated by a
 
 ![Lifeboat live Testnet vault overview showing 25-bucket rolling allowance and dual-key bulkhead](./docs/screenshots/vault-overview.png)
 
-### Verify in 2 Minutes
+## How to Run (Verify in 2 Minutes)
 
 Requires **Node.js `>= 22.18.0`** (runs `.ts` imports natively via `node` CLI scripts).
+
+No environment variables, API keys, or secrets are required. Run `npm run demo` against live Stellar Testnet or append `?preview=mock` for offline deterministic replay.
 
 ```bash
 npm ci
@@ -33,6 +35,17 @@ npm run verify:blocks   # verifies all 19 Testnet proofs (RPC + Horizon archive 
 - **Treasury Operators & Long-Horizon Self-Custody:** Use instant device passkeys (`Touch ID`, `Windows Hello`, security keys) for operational spending capped by a true 25-bucket rolling window, while high-value transfers, `approve()` spender allowances, and policy changes require an offline paper `ML-DSA` recovery sheet.
 - **Wallet & Consumer App Builders on Stellar:** Forkable reference architecture for non-custodial recovery and blind-`approve()` phishing immunity without running a backend co-signer. Deploy vaults with anti-squatting `predict_address` bound salts via [`lifeboat-factory`](./contracts/lifeboat-factory/src/lib.rs).
 - **Soroban Protocol 30 Engineers:** Stateless FIPS 204 verification for `ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87` via [`mldsa-verifier`](./contracts/mldsa-verifier/src/lib.rs).
+
+---
+
+## Judging Criteria Evidence
+
+| Official Criterion | Weight | Concrete Proof & Verifiable Location |
+|---|---:|---|
+| **Working product** | `30 pts` | Live HTTPS console ([`lifeboat-stellar.vercel.app`](https://lifeboat-stellar.vercel.app)) + deterministic offline replay (`?preview=mock`); `npm run verify:blocks` confirms 19/19 live Testnet v2 proofs (RPC + archival Horizon fallback) across 3 deployed showcase vaults (`Main`, `Evacuation`, `Recovery`) extended `+3,000,000` ledgers; CI green (`stellar contract build`, `cargo test --workspace`, `npm test`, `npm run build`). |
+| **Innovation** | `25 pts` | First-principles asymmetric custody pairing Protocol 30 ("Bell") native `ml_dsa_44/65/87_verify` ([`mldsa-verifier`](./contracts/mldsa-verifier/src/lib.rs)) with WebAuthn L3 `secp256r1` inside `CustomAccountInterface::__check_auth`, a 25-bucket rolling window eliminating fixed-window `2x` boundary bursts, single-key fault-isolated `evacuate()`, and anti-squatting `lifeboat-factory` bound salts. |
+| **Market fit** | `25 pts` | Targets Stellar treasury operators, long-horizon holders, and wallet builders with instant device passkeys for daily spending, blind-`approve()` phishing immunity, printable offline `8x7` Crockford Base32 + SVG QR sheets ([`recoverySheet.ts`](./src/keys/recoverySheet.ts)), and `< 2%` Protocol 30 CPU budget (`0.0014410` to `0.0019641 XLM` Testnet fees). |
+| **Code quality** | `20 pts` | Modular Rust workspace (`lifeboat-types`, `mldsa-verifier`, `lifeboat-factory`, `lifeboat-account` split across `allowance.rs`, `webauthn.rs`, `recovery.rs`, `lifeboat.rs`, `policy.rs`); single-source [`policy-matrix.json`](./policy-matrix.json) verified across `21 x 4 = 84` auth cells, 7 threat scenarios, and `1,000`-case `proptest` (`14/14` Rust tests, `11/11` Vitest tests, `0` warnings, [`LICENSE`](./LICENSE)). |
 
 ---
 
@@ -86,9 +99,9 @@ Key architectural guarantees:
 | **5. Batched transfer split & `approve()` trap** | Batches sub-cap SAC transfers or calls `approve()` | Sums all `spend_token::transfer(from==self)` in batch (`120 > 100 -> error 7`); any non-transfer call forces both keys | `case5_multi_transfer_batch_accumulation_and_approve_block`, Step 7 |
 | **6. Cloned passkey / JSON prefix / missing UV** | Replayed `signCount` or injected JSON key | Enforces strict 91-byte L3 `clientDataJSON` prefix (error 13), optional `rpIdHash` (error 12), `UP` (error 10), `UV` (error 11); accepts synced passkeys reporting constant `signCount = 0` and enforces strictly monotonic progression once nonzero (`signCount > 0`, error 14 `PasskeyCloneSuspected`) | `case6_webauthn_strict_l3_prefix_uv_rpid_and_clone_counter` |
 | **7. Rogue Lifeboat redirect** | Attempts to re-route evacuation destination | Self-referential address blocked (error 21); changes require both keys + timelock delay (error 23), cancellable by either key alone | `case7_lifeboat_destination_timelock_and_single_key_cancel` |
-| **8. Fixed-window boundary `2x` spend burst** | Spends at window end then immediately after reset | Tracks 24 sub-buckets plus 1 active head bucket (spends expire 24–25 hours later on a 24h window); guarantees `total_spent <= daily_limit` over any span `<= window_secs` (verified against exact timestamps across 1,000 random traces) | `proptest_25_bucket_rolling_window_never_allows_burst` (1,000 cases) |
+| **8. Fixed-window boundary `2x` spend burst** | Spends at window end then immediately after reset | Tracks 24 sub-buckets plus 1 active head bucket (spends expire 24-25 hours later on a 24h window); guarantees `total_spent <= daily_limit` over any span `<= window_secs` (verified against exact timestamps across 1,000 random traces) | `proptest_25_bucket_rolling_window_never_allows_burst` (1,000 cases) |
 | **9. Factory address squatting** | Front-runs deployer with swapped signer or cap | `bound_salt` commits to all keys, policy parameters, and Lifeboat address before `deploy_contract` | `bound_salt_prevents_squatting_and_predict_matches_deploy`, Step 3 |
-| **10. Quantum attacker breaks `secp256r1` (P-256)** | Forges passkey signatures without holding `ML-DSA` key | Arbitrary reserve transfers, `token_approve()`, and rule changes still require `ML-DSA`, limiting an attacker to the remaining daily passkey limit or calling `veto_recovery` until the owner runs `freeze` or `evacuate()` with the offline key. Because single-key `evacuate()` sweeps only to `lifeboat_address`, pointing it to a post-quantum `C...` smart-contract vault keeps reserve transfers gated by `ML-DSA` all the way to a non-classical destination | `policy-matrix.json` (`evacuate`, `transfer_over_allowance`, `token_approve`), Steps 6–8, 16 |
+| **10. Quantum attacker breaks `secp256r1` (P-256)** | Forges passkey signatures without holding `ML-DSA` key | Arbitrary reserve transfers, `token_approve()`, and rule changes still require `ML-DSA`, limiting an attacker to the remaining daily passkey limit or calling `veto_recovery` until the owner runs `freeze` or `evacuate()` with the offline key. Because single-key `evacuate()` sweeps only to `lifeboat_address`, pointing it to a post-quantum `C...` smart-contract vault keeps reserve transfers gated by `ML-DSA` all the way to a non-classical destination | `policy-matrix.json` (`evacuate`, `transfer_over_allowance`, `token_approve`), Steps 6-8, 16 |
 
 ---
 
@@ -169,4 +182,4 @@ npm run demo
 
 ## License
 
-MIT — see [`LICENSE`](./LICENSE).
+MIT (see [`LICENSE`](./LICENSE)).

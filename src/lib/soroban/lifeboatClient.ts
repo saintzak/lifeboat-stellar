@@ -103,18 +103,35 @@ export function createRpcServer(rpcUrl = TESTNET_RPC_URL): rpc.Server {
   return new rpc.Server(rpcUrl);
 }
 
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function withRpcRetry<T>(fn: () => Promise<T>): Promise<T> {
   let lastErr: unknown;
   for (let i = 0; i < 3; i++) {
     try {
-      return await fn();
+      return await withTimeout(fn(), 15_000, "Stellar Testnet RPC request");
     } catch (err) {
       if (err instanceof SorobanPolicyError) {
         throw err;
       }
       lastErr = err;
       if (i < 2) {
-        await new Promise((r) => setTimeout(r, 1200 * (i + 1)));
+        await new Promise((r) => setTimeout(r, 800 * (i + 1)));
       }
     }
   }
@@ -138,7 +155,9 @@ export async function ensureFundedTestnetKeypair(
   let lastFetchErr: unknown = null;
   for (let tryNum = 0; tryNum < 3; tryNum++) {
     try {
-      const res = await fetch(`${FRIENDBOT_URL}/?addr=${encodeURIComponent(kp.publicKey())}`);
+      const res = await fetch(`${FRIENDBOT_URL}/?addr=${encodeURIComponent(kp.publicKey())}`, {
+        signal: AbortSignal.timeout(15_000),
+      });
       if (!res.ok) {
         const txt = await res.text();
         if (!txt.includes("createAccountAlreadyExist")) {
@@ -337,7 +356,7 @@ export async function getXlmBalanceStroops(
 }
 
 export async function getLatestLedgerInfo(server = createRpcServer()) {
-  return server.getLatestLedger();
+  return withRpcRetry(() => server.getLatestLedger());
 }
 
 export async function predictVaultAddressViaFactory(params: {

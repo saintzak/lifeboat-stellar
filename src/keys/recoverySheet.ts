@@ -123,7 +123,7 @@ export function decodeSheetCode(code: string): { tier: PqTier; seed32: Uint8Arra
 
   const expected = sha256(payload35.slice(0, 33));
   if (payload35[33] !== expected[0] || payload35[34] !== expected[1]) {
-    throw new Error("Recovery sheet checksum mismatch — verify every group carefully.");
+    throw new Error("Recovery sheet checksum mismatch: verify every group carefully.");
   }
 
   return {

@@ -88,6 +88,7 @@ export function App() {
   );
   const [snapshot, setSnapshot] = useState<VaultSnapshot | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [rpcBannerError, setRpcBannerError] = useState<string | null>(null);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [sessionSheetCode, setSessionSheetCode] = useState<string | null>(null);
 
@@ -110,11 +111,14 @@ export function App() {
 
   const refresh = useCallback(async () => {
     setLoadError(null);
+    setRpcBannerError(null);
     try {
       const next = await adapter.getSnapshot();
       setSnapshot(next);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      setLoadError(message);
+      setRpcBannerError(message);
     }
   }, [adapter]);
 
@@ -123,8 +127,13 @@ export function App() {
   }, [refresh]);
 
   const handleSelectVault = async (id: string) => {
-    const next = await adapter.selectVault(id);
-    setSnapshot(next);
+    setRpcBannerError(null);
+    try {
+      const next = await adapter.selectVault(id);
+      setSnapshot(next);
+    } catch (err) {
+      setRpcBannerError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   if (!snapshot) {
@@ -165,12 +174,13 @@ export function App() {
 
   const vaultOptions = adapter.listVaultOptions();
   const logs = adapter.getLogs(snapshot.vaultAddress);
+  const isInspectorRoute = route === "#/inspector";
 
   return (
     <div
       className="min-h-[100dvh]"
       style={{
-        backgroundColor: route === "#/inspector" ? "var(--engine-bg)" : "var(--paper)",
+        backgroundColor: isInspectorRoute ? "var(--engine-bg)" : "var(--paper)",
       }}
     >
       <TopNavBar
@@ -182,6 +192,53 @@ export function App() {
         onSelectVault={(id) => void handleSelectVault(id)}
         onNavigate={navigate}
       />
+
+      {rpcBannerError && (
+        <div
+          role="alert"
+          className="px-4 py-2.5 text-[13px] sm:px-6 lg:px-8"
+          style={{
+            backgroundColor: isInspectorRoute ? "var(--engine-surface)" : "var(--paper-raised)",
+            borderBottom: `1px solid ${isInspectorRoute ? "var(--engine-refused)" : "var(--refused)"}`,
+            color: isInspectorRoute ? "var(--engine-ink)" : "var(--ink)",
+          }}
+        >
+          <div className="mx-auto flex max-w-[1200px] flex-wrap items-center justify-between gap-3">
+            <span style={{ color: isInspectorRoute ? "var(--engine-refused)" : "var(--refused)" }}>
+              Testnet RPC error: {rpcBannerError}
+            </span>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => void refresh()}
+                className="px-2.5 py-1 text-[12px] font-medium"
+                style={{
+                  backgroundColor: isInspectorRoute ? "var(--engine-ink)" : "var(--navy)",
+                  color: isInspectorRoute ? "var(--engine-bg)" : "var(--navy-ink)",
+                  borderRadius: "var(--r-control)",
+                }}
+              >
+                Retry
+              </button>
+              <a
+                href="?preview=mock#/"
+                className="text-[12px] font-medium underline underline-offset-2"
+                style={{ color: isInspectorRoute ? "var(--engine-ink)" : "var(--ink)" }}
+              >
+                Open offline preview
+              </a>
+              <button
+                type="button"
+                onClick={() => setRpcBannerError(null)}
+                className="text-[12px] underline underline-offset-2"
+                style={{ color: isInspectorRoute ? "var(--engine-ink-2)" : "var(--ink-2)" }}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <main>
         {route === "#/" && (
