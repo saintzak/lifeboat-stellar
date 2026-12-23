@@ -232,13 +232,16 @@ async function main() {
   // 2. Verify live Testnet contract states for showcase vaults
   const mainStatus = await getVaultStatusV2(manifest.showcaseVaults.main.address, server);
   const recStatus = await getVaultStatusV2(manifest.showcaseVaults.recovery.address, server);
-  if (mainStatus.version !== 2 || mainStatus.frozen !== false) {
-    throw new Error(`Unexpected Main vault state: v=${mainStatus.version} frozen=${mainStatus.frozen}`);
+  if (mainStatus.version !== 2) {
+    throw new Error(`Unexpected Main vault version: ${mainStatus.version}`);
+  }
+  if (mainStatus.frozen) {
+    console.warn("WARNING: Main vault is frozen. Its test passkey is public, so anyone can do this. Recorded proofs are unaffected.");
   }
   if (!recStatus.frozen) {
     throw new Error("Expected recovery vault to remain frozen post-finalize");
   }
-  console.log("VERIFIED_SHOWCASE_STATES: main unfrozen v2, recovery frozen+recovered v2.");
+  console.log(`VERIFIED_SHOWCASE_STATES: main ${mainStatus.frozen ? "frozen" : "unfrozen"} v2, recovery frozen+recovered v2.`);
 
   // 3. Zero-secret live RPC probes (mldsa-verifier return value, bound-salt predict_address, live #7 __check_auth)
   const verifierId = manifest.contracts.mldsaVerifier.contractId;

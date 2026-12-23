@@ -56,14 +56,14 @@ npm run verify:blocks   # verifies all 19 Testnet proofs (RPC + Horizon archive 
 |---|---:|---|
 | **Working product** | `30 pts` | Live HTTPS console ([`lifeboat-stellar.vercel.app`](https://lifeboat-stellar.vercel.app)) + deterministic offline replay (`?preview=mock`); `npm run verify:blocks` confirms 19/19 live Testnet v2 proofs (RPC + archival Horizon fallback) across 3 deployed showcase vaults (`Main`, `Evacuation`, `Recovery`) extended `+3,000,000` ledgers; CI green (`stellar contract build`, `cargo test --workspace`, `npm test`, `npm run build`). |
 | **Innovation** | `25 pts` | First-principles asymmetric custody pairing Protocol 30 ("Bell") native `ml_dsa_44/65/87_verify` ([`mldsa-verifier`](./contracts/mldsa-verifier/src/lib.rs)) with WebAuthn L3 `secp256r1` inside `CustomAccountInterface::__check_auth`, a 25-bucket rolling window eliminating fixed-window `2x` boundary bursts, single-key fault-isolated `evacuate()`, and anti-squatting `lifeboat-factory` bound salts. |
-| **Market fit** | `25 pts` | Targets Stellar treasury operators, long-horizon holders, and wallet builders with instant device passkeys for daily spending, passkey-only `approve()` calls are rejected, printable offline `8x7` Crockford Base32 + SVG QR sheets ([`recoverySheet.ts`](./src/keys/recoverySheet.ts)), and `< 2%` Protocol 30 CPU budget (`0.0014410` to `0.0019641 XLM` Testnet fees). |
+| **Market fit** | `25 pts` | Targets Stellar treasury operators, long-horizon holders, and wallet builders with instant device passkeys for daily spending, rejection of passkey-only `approve()` calls, printable offline `8x7` Crockford Base32 + SVG QR sheets ([`recoverySheet.ts`](./src/keys/recoverySheet.ts)), and `< 2%` Protocol 30 CPU budget (`0.0014410` to `0.0019641 XLM` Testnet fees). |
 | **Code quality** | `20 pts` | Modular Rust workspace (`lifeboat-types`, `mldsa-verifier`, `lifeboat-factory`, `lifeboat-account` split across `allowance.rs`, `webauthn.rs`, `recovery.rs`, `lifeboat.rs`, `policy.rs`); single-source [`policy-matrix.json`](./policy-matrix.json) verified across `21 x 4 = 84` auth cells, 7 threat scenarios, and `1,000`-case `proptest` (`14/14` Rust tests, `11/11` Vitest tests, `0` warnings, [`LICENSE`](./LICENSE)). |
 
 ---
 
 ## Why Two Asymmetric Keys + Pre-Committed Lifeboat
 
-A naive 2-of-2 wallet turns either lost factor into permanent fund loss, while an unrestricted passkey leaves the entire balance vulnerable to a single `approve()` trap. Lifeboat separates authority into three rules enforced inside [`policy.rs`](./contracts/lifeboat-account/src/policy.rs):
+A naive 2-of-2 wallet turns either lost factor into permanent fund loss, while an unrestricted passkey leaves the entire balance vulnerable to a single `approve()` trap. Lifeboat separates authority into four rules enforced inside [`policy.rs`](./contracts/lifeboat-account/src/policy.rs):
 
 | Action Tier | Keys Required | Purpose |
 |---|---|---|
@@ -104,7 +104,7 @@ Key architectural guarantees:
 
 | Scenario | Attacker Capability | On-Chain Defense & Outcome | Verified Test / Live Testnet Proof |
 |---|---|---|---|
-| **1. Stolen unlocked phone** | Holds active `secp256r1` passkey | Capped to remaining 25-bucket allowance; blocked from reserve sends (error 7), `approve()` (error 7), and unfreeze; offline key freezes (error 20) or sweeps all assets via `evacuate()` | `case1_stolen_phone_offline_freeze_and_evacuate`, Steps 6, 7, 9, 10, 16 |
+| **1. Stolen unlocked phone** | Holds active `secp256r1` passkey | Capped to remaining 25-bucket allowance; blocked from reserve sends (error 7), `approve()` (error 7), and unfreeze; offline key freezes (error 20) or sweeps XLM and registered tokens via `evacuate()` | `case1_stolen_phone_offline_freeze_and_evacuate`, Steps 6, 7, 9, 10, 16 |
 | **2. Compromised offline paper sheet** | Holds `ML-DSA` recovery seed | Cannot transfer or approve (`MissingPasskeySig`, error 6); starting recovery opens public timelock; active phone calls `veto_recovery` and rotates key (`rotate_offline_key` clears pending recovery). If nobody vetoes before finalization, the thief controls both keys. | `case2_compromised_offline_sheet_veto_and_rotate`, Steps 12, 13, 14 |
 | **3. Lost / destroyed phone** | None (owner holds offline sheet) | `initiate_recovery` requires `ML-DSA`; blocked before ETA (error 17); permissionless `finalize_recovery` swaps passkey while preserving `frozen` state & rolling allowance | `case3_lost_phone_legitimate_recovery_preserves_freeze_and_allowance`, Steps 17, 18, 19 |
 | **4. Malicious secondary/paused token during evacuation** | Broken/paused SAC contract in `sweep_tokens` | `evacuate()` freezes vault first, then isolates each SAC `balance`/`transfer` in `try_invoke_contract` so a token call that fails is skipped while XLM and healthy tokens are swept | `case4_evacuate_resilient_to_broken_secondary_token` (broken-token skip); Step 16 (healthy multi-asset sweep) |
@@ -189,7 +189,8 @@ npm run demo
 
 - **Testnet prototype:** The contracts have not been independently audited. Do not use them with real funds.
 - **Passkey testing:** The 19 recorded proofs use software P-256 test keys. The browser WebAuthn flow was tested with Chromium's virtual authenticator, not yet with a physical device. Device passkeys need `localhost` or HTTPS.
-- **Public showcase keys:** The showcase passkeys come from fixed strings in `scripts/e2e-testnet.mjs`, so anyone can sign with them. If someone freezes or evacuates the main vault, its balance will change and the live-state check in `verify:blocks` will fail. The 19 recorded transactions are checked first and are unaffected.
+- **Public test keys:** The showcase passkeys are throwaway Testnet fixtures derived from fixed strings in `scripts/e2e-testnet.mjs`. They were never secret and control no real funds, but anyone can sign with them. If someone freezes or evacuates the main vault, its balance or status will change and `verify:blocks` will print a warning if it is frozen. The 19 recorded transactions are checked first and are unaffected.
+- **Test EURC:** The EURC in the showcase vaults is a Testnet token issued by this project. It is not Circle's EURC and has no value.
 - **Short demo delays:** Showcase and console-created vaults use 60-second recovery and Lifeboat-change delays. Production vaults need much longer delays so the owner has time to react.
 - **Evacuation scope:** `evacuate` moves the spend token (XLM here) and up to 8 registered tokens. Failed token transfers are skipped. A `G...` Lifeboat address needs a trustline for each issued asset.
 - **Testnet resets:** Extended TTLs prevent archival but do not survive a Testnet reset, which removes contracts and transaction history, including from Horizon. After a reset, use the demo video or `?preview=mock` until the contracts are redeployed.
