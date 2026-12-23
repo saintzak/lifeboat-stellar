@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { VaultAdapter } from "../adapters/VaultAdapter.ts";
 import { MOCK_DEMO_SHEET_CODE } from "../adapters/mockAdapter.ts";
 import { formatDurationShort, formatFingerprint, middleTruncate } from "../domain/format.ts";
+import { parseVaultAddressInput } from "../domain/vaultAddress.ts";
 import type { SignerMode, VaultSnapshot } from "../domain/types.ts";
 import { parseOfflineRecoveryInput, type DerivedPqKeypair } from "../keys/recoverySheet.ts";
 import { AddressChip } from "../ui/AddressChip.tsx";
@@ -13,6 +14,7 @@ interface RecoverScreenProps {
   snapshot: VaultSnapshot;
   nowSec: number;
   sessionSheetCode?: string | null;
+  onLoadVault: (vaultId: string) => Promise<void>;
   onRefresh: () => Promise<void>;
   onNavigate: (route: AppRoute) => void;
 }
@@ -22,6 +24,7 @@ export function RecoverScreen({
   snapshot,
   nowSec,
   sessionSheetCode,
+  onLoadVault,
   onRefresh,
   onNavigate,
 }: RecoverScreenProps) {
@@ -34,6 +37,9 @@ export function RecoverScreen({
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [okMsg, setOkMsg] = useState<string | null>(null);
+  const [vaultInput, setVaultInput] = useState("");
+  const [loadingVault, setLoadingVault] = useState(false);
+  const [vaultError, setVaultError] = useState<string | null>(null);
 
   let parsedKey: DerivedPqKeypair | null = null;
   let fingerprintMatch = false;
@@ -49,6 +55,23 @@ export function RecoverScreen({
   const pending = status.recovery;
   const secsLeft = pending ? Math.max(0, pending.etaTimestamp - nowSec) : 0;
   const readyToStart = !busy && parsedKey !== null && fingerprintMatch;
+
+  const handleLoadVault = async () => {
+    setVaultError(null);
+    setErrMsg(null);
+    setOkMsg(null);
+    setLoadingVault(true);
+    try {
+      const parsed = parseVaultAddressInput(vaultInput);
+      await onLoadVault(parsed.vaultAddress);
+      if (parsed.sheetCode) setSheetInput(parsed.sheetCode);
+      setVaultInput("");
+    } catch (err) {
+      setVaultError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingVault(false);
+    }
+  };
 
   const handleStart = async () => {
     setErrMsg(null);
@@ -77,9 +100,9 @@ export function RecoverScreen({
     setErrMsg(null);
     setBusy(true);
     try {
-      await adapter.finalizeRecovery();
+      const res = await adapter.finalizeRecovery();
       await onRefresh();
-      setOkMsg("Passkey replaced. Existing freeze state and rolling allowance were preserved.");
+      setOkMsg(res.logEntry.detail);
       setTimeout(() => onNavigate("#/"), 800);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : String(err));
@@ -103,6 +126,67 @@ export function RecoverScreen({
       </div>
 
       <div className="mt-8 space-y-5">
+        {!isMock && (
+          <section
+            className="p-5"
+            style={{
+              backgroundColor: "var(--paper-raised)",
+              border: "1px solid var(--rule-strong)",
+            }}
+          >
+            <h2 className="text-[15px] font-semibold text-[var(--ink)]">Vault to recover</h2>
+            <p className="mt-1 text-[13px] text-[var(--ink-2)]">
+              {snapshot.isDemo
+                ? "Showing the shared demo vault. To recover your own vault on this device, enter its address or paste the text from your sheet's QR code."
+                : "On a new device? Enter the vault address from your sheet, or paste the text from its QR code."}
+            </p>
+            <form
+              className="mt-3 flex flex-wrap gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleLoadVault();
+              }}
+            >
+              <input
+                type="text"
+                value={vaultInput}
+                onChange={(e) => {
+                  setVaultInput(e.target.value);
+                  setVaultError(null);
+                }}
+                aria-label="Vault address"
+                autoComplete="off"
+                spellCheck={false}
+                autoCapitalize="off"
+                placeholder="C... or lifeboat://recover?..."
+                className="min-w-[200px] flex-1 px-3 py-2 font-ledger-mono text-[13px] text-[var(--ink)]"
+                style={{
+                  backgroundColor: "var(--paper)",
+                  border: "1px solid var(--rule-strong)",
+                  borderRadius: "var(--r-control)",
+                }}
+              />
+              <button
+                type="submit"
+                disabled={loadingVault || busy || !vaultInput.trim()}
+                className="px-4 py-2 text-[13px] font-semibold disabled:opacity-50"
+                style={{
+                  backgroundColor: "var(--navy)",
+                  color: "var(--navy-ink)",
+                  borderRadius: "var(--r-control)",
+                }}
+              >
+                {loadingVault ? "Loading..." : "Load vault"}
+              </button>
+            </form>
+            {vaultError && (
+              <p className="mt-2 text-[12px]" style={{ color: "var(--refused)" }}>
+                {vaultError}
+              </p>
+            )}
+          </section>
+        )}
+
         {/* Step 1: Load Recovery Sheet */}
         <section
           className="p-5"
@@ -295,7 +379,9 @@ export function RecoverScreen({
             </div>
           ) : (
             <p className="mt-1.5 text-[13px]">
-              Once started, recovery enters a {formatDurationShort(status.policy.recoveryDelaySecs)} waiting room that survives closing this browser tab before final passkey activation.
+              {isMock
+                ? `Once started, recovery enters a ${formatDurationShort(status.policy.recoveryDelaySecs)} waiting room before the new passkey takes over.`
+                : `Once started, recovery enters a ${formatDurationShort(status.policy.recoveryDelaySecs)} waiting room. The replacement passkey is saved in this browser, so you can close the tab and come back to finalize.`}
             </p>
           )}
         </section>

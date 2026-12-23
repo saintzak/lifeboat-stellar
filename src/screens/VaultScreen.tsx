@@ -27,11 +27,12 @@ import type { AppRoute } from "../ui/TopNavBar.tsx";
 
 const PAYEES = [
   { label: "Cloud provider", address: "GCSQ4XEHFUI72RHSRIK3TMRJSB3LJNC2S24EFSDORKJHFCKK7ARGMJ5E" },
-  { label: "Reserve treasury", address: "GBXGQJWVLWOYHFLVTKWV5FGHA3LNYY2JQKM7OAJAUEQFU6LPCSEFVXON" },
+  { label: "Reserve treasury", address: "GDPW3K5JDMZP3LVW33ROTERMS2Q6DBXZILPO3FWZXXLPJ4ASDWPPNDIA" },
 ];
 
 type ActiveSheet =
   | null
+  | { kind: "freeze" }
   | { kind: "unfreeze" }
   | { kind: "verify_sheet" }
   | { kind: "rotate_offline" }
@@ -59,6 +60,21 @@ export function VaultScreen({
 }: VaultScreenProps) {
   const { status } = snapshot;
   const isMock = adapter.modeName === "mock";
+  const canSign = adapter.hasLocalSigner(snapshot.vaultAddress);
+  const readOnlyShowcase = !canSign && snapshot.isDemo;
+  const needsRecovery = !canSign && !snapshot.isDemo;
+  const routeLink = (route: AppRoute, label: string) => (
+    <a
+      href={route}
+      onClick={(e) => {
+        e.preventDefault();
+        onNavigate(route);
+      }}
+      className="underline underline-offset-2 hover:text-[var(--ink)]"
+    >
+      {label}
+    </a>
+  );
 
   const [actionIntent, setActionIntent] = useState<"transfer" | "approve">("transfer");
   const [selectedPayeeIdx, setSelectedPayeeIdx] = useState(0);
@@ -88,6 +104,7 @@ export function VaultScreen({
   const [showModalSheet, setShowModalSheet] = useState(false);
   const [modalLifeboatInput, setModalLifeboatInput] = useState("");
   const [modalResult, setModalResult] = useState<string | null>(null);
+  const [freezeKeyChoice, setFreezeKeyChoice] = useState<"passkey" | "offline">("passkey");
   const [evacuateKeyChoice, setEvacuateKeyChoice] = useState<"passkey" | "offline">("passkey");
   const [rotatedCandidate, setRotatedCandidate] = useState<DerivedPqKeypair | null>(null);
 
@@ -173,19 +190,6 @@ export function VaultScreen({
       });
     } catch (err) {
       setSheetError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleFreezeSingleKey = async () => {
-    setBusy(true);
-    setModalResult(null);
-    try {
-      await adapter.freeze("passkey");
-      await onRefresh();
-    } catch (err) {
-      setSendFeedback({ kind: "refused", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setBusy(false);
     }
@@ -294,7 +298,7 @@ export function VaultScreen({
   return (
     <div className="mx-auto max-w-[1200px] px-4 py-6 sm:px-6 lg:px-8">
       {/* Status banner separating simulated offline preview from live Testnet */}
-      {snapshot.isDemo && (
+      {(snapshot.isDemo || needsRecovery) && (
         <div
           className="mb-5 border-b pb-3 text-[13px]"
           style={{ borderColor: "var(--rule)", color: "var(--ink-2)" }}
@@ -321,9 +325,15 @@ export function VaultScreen({
               </a>
               .
             </>
+          ) : needsRecovery ? (
+            <>
+              This browser has no passkey for this vault. You can still freeze it or abandon ship with the offline sheet, or{" "}
+              {routeLink("#/recover", "recover it")} to put a passkey on this device.
+            </>
           ) : (
             <>
-              Live demo vault on Stellar Testnet. Read directly from Soroban contract storage.{" "}
+              Shared Testnet vault, read-only here. Its balance and rules are read live from Soroban contract storage.{" "}
+              {routeLink("#/new", "Create your own vault")} to send, freeze, or recover.{" "}
               <a
                 href="?preview=mock#/"
                 className="underline underline-offset-2 hover:text-[var(--ink)]"
@@ -364,20 +374,22 @@ export function VaultScreen({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleVeto()}
-              className="px-3.5 py-1.5 text-[13px] font-semibold transition disabled:opacity-60"
-              style={{
-                backgroundColor: "var(--paper-raised)",
-                border: "1px solid var(--ink)",
-                borderRadius: "var(--r-control)",
-                color: "var(--ink)",
-              }}
-            >
-              Veto with passkey
-            </button>
+            {canSign && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleVeto()}
+                className="px-3.5 py-1.5 text-[13px] font-semibold transition disabled:opacity-60"
+                style={{
+                  backgroundColor: "var(--paper-raised)",
+                  border: "1px solid var(--ink)",
+                  borderRadius: "var(--r-control)",
+                  color: "var(--ink)",
+                }}
+              >
+                Veto with passkey
+              </button>
+            )}
             {recoveryCountdown > 0 ? (
               <span
                 className="px-2.5 py-1.5 text-[13px] font-medium tnum"
@@ -420,21 +432,23 @@ export function VaultScreen({
               Transfers require both keys. Single-key evacuation to your lifeboat address and recovery veto remain active.
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setModalResult(null);
-              setSafetySheet({ kind: "unfreeze" });
-            }}
-            className="px-3.5 py-1.5 text-[13px] font-semibold"
-            style={{
-              backgroundColor: "var(--paper-raised)",
-              borderRadius: "var(--r-control)",
-              color: "var(--ink)",
-            }}
-          >
-            Unfreeze with both keys
-          </button>
+          {canSign && (
+            <button
+              type="button"
+              onClick={() => {
+                setModalResult(null);
+                setSafetySheet({ kind: "unfreeze" });
+              }}
+              className="px-3.5 py-1.5 text-[13px] font-semibold"
+              style={{
+                backgroundColor: "var(--paper-raised)",
+                borderRadius: "var(--r-control)",
+                color: "var(--ink)",
+              }}
+            >
+              Unfreeze with both keys
+            </button>
+          )}
         </div>
       )}
 
@@ -461,9 +475,9 @@ export function VaultScreen({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !canSign}
               onClick={() => void handleCancelLifeboatChange()}
-              className="px-3 py-1 text-[13px] font-medium"
+              className="px-3 py-1 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
               style={{
                 border: "1px solid var(--rule-strong)",
                 borderRadius: "var(--r-control)",
@@ -868,25 +882,40 @@ export function VaultScreen({
               </div>
             )}
 
-            <button
-              type="button"
-              disabled={busy || !amountValid}
-              onClick={() => void handleSend(false)}
-              className="w-full py-2.5 text-[14px] font-semibold transition hover:opacity-95 active:scale-[0.99] disabled:opacity-45"
-              style={{
-                backgroundColor: decision.keysNeeded === "both" ? "var(--seal)" : "var(--navy)",
-                color: decision.keysNeeded === "both" ? "var(--ink)" : "var(--navy-ink)",
-                borderRadius: "var(--r-control)",
-              }}
-            >
-              {busy
-                ? "Signing and verifying..."
-                : actionIntent === "approve"
-                  ? "Approve with passkey + offline key"
-                  : decision.keysNeeded === "both"
-                    ? "Send with passkey + offline key"
-                    : "Send with passkey"}
-            </button>
+            {readOnlyShowcase || needsRecovery ? (
+              <button
+                type="button"
+                onClick={() => onNavigate(readOnlyShowcase ? "#/new" : "#/recover")}
+                className="w-full py-2.5 text-[14px] font-semibold transition hover:opacity-95 active:scale-[0.99]"
+                style={{
+                  backgroundColor: "var(--navy)",
+                  color: "var(--navy-ink)",
+                  borderRadius: "var(--r-control)",
+                }}
+              >
+                {readOnlyShowcase ? "Create your own vault to send" : "Recover this vault to send"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy || !amountValid}
+                onClick={() => void handleSend(false)}
+                className="w-full py-2.5 text-[14px] font-semibold transition hover:opacity-95 active:scale-[0.99] disabled:opacity-45"
+                style={{
+                  backgroundColor: decision.keysNeeded === "both" ? "var(--seal)" : "var(--navy)",
+                  color: decision.keysNeeded === "both" ? "var(--ink)" : "var(--navy-ink)",
+                  borderRadius: "var(--r-control)",
+                }}
+              >
+                {busy
+                  ? "Signing and verifying..."
+                  : actionIntent === "approve"
+                    ? "Approve with passkey + offline key"
+                    : decision.keysNeeded === "both"
+                      ? "Send with passkey + offline key"
+                      : "Send with passkey"}
+              </button>
+            )}
 
             {/* Collapsed Demo / Test Controls */}
             <details className="border-t border-[var(--rule)] pt-3 text-[12px]">
@@ -979,7 +1008,7 @@ export function VaultScreen({
                   >
                     {isMock
                       ? "Try sending with the passkey only (simulated refusal)."
-                      : snapshot.isDemo
+                      : !canSign
                         ? "Try sending with the passkey only (policy check; cites recorded Step 6 proof)."
                         : "Try sending with the passkey only (refused in Testnet RPC simulation)."}
                   </button>
@@ -996,6 +1025,16 @@ export function VaultScreen({
         <p className="mt-1 text-[13px] text-[var(--ink-2)]">
           One key can freeze spending, veto recovery, or abandon ship to your lifeboat address. Changing rules or moving reserve funds takes both keys.
         </p>
+        {readOnlyShowcase && (
+          <p className="mt-2 text-[13px] text-[var(--ink-2)]">
+            Actions are disabled on this shared vault. {routeLink("#/new", "Create your own vault")} to try them on Testnet.
+          </p>
+        )}
+        {needsRecovery && (
+          <p className="mt-2 text-[13px] text-[var(--ink-2)]">
+            Without a passkey in this browser, freeze and abandon ship work with the offline sheet alone. The other actions need both keys.
+          </p>
+        )}
 
         <div className="mt-4 divide-y divide-[var(--rule)] border-y border-[var(--rule)]">
           {/* Row 1: Passkey */}
@@ -1011,11 +1050,12 @@ export function VaultScreen({
               {status.frozen ? (
                 <button
                   type="button"
+                  disabled={!canSign}
                   onClick={() => {
                     setModalResult(null);
                     setSafetySheet({ kind: "unfreeze" });
                   }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[13px] font-medium"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
                   style={{
                     backgroundColor: "var(--navy)",
                     color: "var(--navy-ink)",
@@ -1028,9 +1068,13 @@ export function VaultScreen({
               ) : (
                 <button
                   type="button"
-                  disabled={busy}
-                  onClick={() => void handleFreezeSingleKey()}
-                  className="px-3 py-1.5 text-[13px] font-medium transition hover:bg-[var(--paper-raised)]"
+                  disabled={busy || readOnlyShowcase}
+                  onClick={() => {
+                    setModalResult(null);
+                    setFreezeKeyChoice(canSign ? "passkey" : "offline");
+                    setSafetySheet({ kind: "freeze" });
+                  }}
+                  className="px-3 py-1.5 text-[13px] font-medium transition hover:bg-[var(--paper-raised)] disabled:cursor-not-allowed disabled:opacity-45"
                   style={{
                     border: "1px solid var(--rule-strong)",
                     borderRadius: "var(--r-control)",
@@ -1075,12 +1119,13 @@ export function VaultScreen({
               </button>
               <button
                 type="button"
+                disabled={!canSign}
                 onClick={() => {
                   setModalResult(null);
                   setRotatedCandidate(generateRecoverySheetKey(status.offlineKey.tier));
                   setSafetySheet({ kind: "rotate_offline" });
                 }}
-                className="px-3 py-1.5 text-[13px] font-medium transition hover:bg-[var(--paper-raised)]"
+                className="px-3 py-1.5 text-[13px] font-medium transition hover:bg-[var(--paper-raised)] disabled:cursor-not-allowed disabled:opacity-45"
                 style={{
                   border: "1px solid var(--rule-strong)",
                   borderRadius: "var(--r-control)",
@@ -1115,12 +1160,13 @@ export function VaultScreen({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                disabled={!canSign}
                 onClick={() => {
                   setModalResult(null);
                   setModalLifeboatInput("");
                   setSafetySheet({ kind: "propose_lifeboat" });
                 }}
-                className="px-3 py-1.5 text-[13px] font-medium transition hover:bg-[var(--paper-raised)]"
+                className="px-3 py-1.5 text-[13px] font-medium transition hover:bg-[var(--paper-raised)] disabled:cursor-not-allowed disabled:opacity-45"
                 style={{
                   border: "1px solid var(--rule-strong)",
                   borderRadius: "var(--r-control)",
@@ -1131,8 +1177,10 @@ export function VaultScreen({
               </button>
               <HoldButton
                 idleLabel="Hold 1.5s to abandon ship"
+                disabled={readOnlyShowcase}
                 onComplete={() => {
                   setModalResult(null);
+                  setEvacuateKeyChoice(canSign ? "passkey" : "offline");
                   setSafetySheet({ kind: "abandon_ship" });
                 }}
               />
@@ -1261,6 +1309,76 @@ export function VaultScreen({
       </section>
 
       {/* Safety Action Sheets */}
+      <SheetModal
+        open={safetySheet?.kind === "freeze"}
+        title="Freeze passkey spending"
+        onClose={() => setSafetySheet(null)}
+      >
+        <div className="space-y-4 text-[14px] text-[var(--ink-2)]">
+          <p>
+            Either key can freeze the vault on its own. While frozen, every transfer needs both keys, and so does unfreezing.
+          </p>
+          <div className="flex gap-2">
+            {(["passkey", "offline"] as const).map((choice) => (
+              <button
+                key={choice}
+                type="button"
+                disabled={choice === "passkey" && !canSign}
+                onClick={() => setFreezeKeyChoice(choice)}
+                className="flex-1 py-1.5 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                style={{
+                  backgroundColor: freezeKeyChoice === choice ? "var(--navy)" : "var(--paper)",
+                  color: freezeKeyChoice === choice ? "var(--navy-ink)" : "var(--ink)",
+                  border: "1px solid var(--rule-strong)",
+                  borderRadius: "var(--r-control)",
+                }}
+              >
+                {choice === "passkey" ? "This browser's passkey" : "Offline recovery sheet"}
+              </button>
+            ))}
+          </div>
+          {freezeKeyChoice === "offline" && renderModalSheetInput()}
+          {modalResult && <p className="text-[13px] text-[var(--refused)]">{modalResult}</p>}
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setSafetySheet(null)}
+              className="px-3.5 py-1.5 text-[13px]"
+              style={{ border: "1px solid var(--rule-strong)", borderRadius: "var(--r-control)" }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                setModalResult(null);
+                try {
+                  const key =
+                    freezeKeyChoice === "offline" ? parseOfflineRecoveryInput(modalSheetText) : undefined;
+                  await adapter.freeze(freezeKeyChoice, key);
+                  await onRefresh();
+                  setSafetySheet(null);
+                } catch (err) {
+                  setModalResult(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="px-4 py-1.5 text-[13px] font-semibold"
+              style={{
+                backgroundColor: "var(--navy)",
+                color: "var(--navy-ink)",
+                borderRadius: "var(--r-control)",
+              }}
+            >
+              {busy ? "Freezing..." : "Freeze now"}
+            </button>
+          </div>
+        </div>
+      </SheetModal>
+
       <SheetModal
         open={safetySheet?.kind === "unfreeze"}
         title="Unfreeze passkey spending"
@@ -1537,8 +1655,9 @@ export function VaultScreen({
               <button
                 key={choice}
                 type="button"
+                disabled={choice === "passkey" && !canSign}
                 onClick={() => setEvacuateKeyChoice(choice)}
-                className="flex-1 py-1.5 text-[13px] font-medium"
+                className="flex-1 py-1.5 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
                 style={{
                   backgroundColor:
                     evacuateKeyChoice === choice ? "var(--navy)" : "var(--paper)",

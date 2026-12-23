@@ -50,6 +50,7 @@ export interface VaultAdapter {
   selectVault(id: string): Promise<VaultSnapshot>;
   getSnapshot(vaultId?: string): Promise<VaultSnapshot>;
   getLogs(vaultId?: string): VaultLogEntry[];
+  hasLocalSigner(vaultId: string): boolean;
 
   deployVault(req: DeployVaultRequest): Promise<{
     vaultAddress: string;

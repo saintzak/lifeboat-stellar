@@ -279,6 +279,7 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
   return {
     modeName: "mock",
     getActiveVaultId: () => activeId,
+    hasLocalSigner: () => true,
     listVaultOptions: () =>
       Array.from(vaults.entries()).map(([id, rec]) => ({
         id,

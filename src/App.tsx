@@ -126,11 +126,19 @@ export function App() {
     void refresh();
   }, [refresh]);
 
-  const handleSelectVault = async (id: string) => {
-    setRpcBannerError(null);
-    try {
+  const loadVault = useCallback(
+    async (id: string) => {
       const next = await adapter.selectVault(id);
+      setRpcBannerError(null);
+      setLoadError(null);
       setSnapshot(next);
+    },
+    [adapter],
+  );
+
+  const handleSelectVault = async (id: string) => {
+    try {
+      await loadVault(id);
     } catch (err) {
       setRpcBannerError(err instanceof Error ? err.message : String(err));
     }
@@ -270,6 +278,7 @@ export function App() {
             snapshot={snapshot}
             nowSec={nowSec}
             sessionSheetCode={sessionSheetCode}
+            onLoadVault={loadVault}
             onRefresh={refresh}
             onNavigate={navigate}
           />

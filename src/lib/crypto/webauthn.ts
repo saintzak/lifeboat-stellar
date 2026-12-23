@@ -182,7 +182,7 @@ export async function createHardwarePasskey(label = "Lifeboat Passkey"): Promise
       pubKeyCredParams: [{ type: "public-key", alg: -7 }],
       authenticatorSelection: {
         residentKey: "preferred",
-        userVerification: "preferred",
+        userVerification: "required",
       },
       timeout: 60_000,
     },
@@ -221,7 +221,7 @@ export async function signChallengeWithHardwarePasskey(
           id: hexToBytes(credIdHex) as Uint8Array<ArrayBuffer>,
         },
       ],
-      userVerification: "preferred",
+      userVerification: "required",
       timeout: 60_000,
     },
   })) as PublicKeyCredential | null;

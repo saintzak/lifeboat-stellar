@@ -17,7 +17,7 @@ Under the hood, a Soroban contract on Stellar Protocol 30 checks WebAuthn `secp2
 **Status:** Testnet prototype, not audited. The recorded proofs use software test passkeys. See [Limitations](#limitations--testnet-notice).
 
 - **Demo video (2m 18s):** [Watch on YouTube](https://youtu.be/IED7YpnOndk). Narration uses an AI clone of the author's own voice. [MP4 mirror](https://github.com/saintzak/lifeboat-stellar/releases/download/v2.0.0/lifeboat-demo.mp4)
-- **Live app (Stellar Testnet):** [lifeboat-stellar.vercel.app](https://lifeboat-stellar.vercel.app). New vaults default to a simulated passkey, with a device passkey option. [Offline preview](https://lifeboat-stellar.vercel.app/?preview=mock)
+- **Live app (Stellar Testnet):** [lifeboat-stellar.vercel.app](https://lifeboat-stellar.vercel.app). New vaults default to a simulated passkey, with a device passkey option. [Offline preview](https://lifeboat-stellar.vercel.app/?preview=mock). The shared demo vault on the landing page is read-only; create your own to sign.
 - **Source:** [github.com/saintzak/lifeboat-stellar](https://github.com/saintzak/lifeboat-stellar)
 
 ![Lifeboat live Testnet vault overview showing 25-bucket rolling allowance and dual-key bulkhead](./docs/screenshots/vault-overview.png)
@@ -29,9 +29,11 @@ Requires **Node.js `>= 22.18.0`** (runs `.ts` imports natively via `node` CLI sc
 No environment variables, API keys, or secrets are required. Run `npm run demo` against live Stellar Testnet or append `?preview=mock` for offline deterministic replay.
 
 ```bash
+git clone https://github.com/saintzak/lifeboat-stellar.git
+cd lifeboat-stellar
 npm ci
-npm run demo            # opens http://localhost:5173 against live Stellar Testnet v2 contracts
-npm run verify:blocks   # verifies all 19 Testnet proofs (RPC + Horizon archive fallback) & live probes
+npm run verify:blocks   # checks all 19 Testnet proofs and live probes, then exits
+npm run demo            # serves http://localhost:5173 against live Testnet until you stop it
 ```
 
 > `npm run verify:blocks` checks Soroban RPC first. Once a transaction leaves the RPC history window (about 7 days), the script uses Horizon instead. Horizon confirms the ledger and the success or failure of each transaction. For the four refused transactions it confirms the contract call failed, but not the numeric error code. Those codes are recorded in [`testnet-proofs.json`](./src/deployments/testnet-proofs.json).
@@ -39,6 +41,13 @@ npm run verify:blocks   # verifies all 19 Testnet proofs (RPC + Horizon archive 
 - Live Dual-Key Reserve TX (`secp256r1` + `ML-DSA-65`, Step 8): [`81da6f5c...`](https://stellar.expert/explorer/testnet/tx/81da6f5cc81aade862e304c88f60bdcf3a0ba341113a5b862ccd4dc7872147ae)
 - Live On-Chain Policy Rejection (`error 7 QuantumCoSignRequired`, Step 6): [`21591fb8...`](https://stellar.expert/explorer/testnet/tx/21591fb83b27a88ad65ac824bf71e0209c8ba6c4f3789795d5812470eacfd022)
 - Live Multi-Asset Evacuation (`300 XLM + 150 EURC -> Lifeboat`, Step 16): [`91ad22c7...`](https://stellar.expert/explorer/testnet/tx/91ad22c70814e4f2b4d861974b898a86be782e7136f037c2797865505049a529)
+
+### Try the full flow in a browser
+
+1. Open the live app, choose **New vault**, tick "I'm evaluating on Testnet (skip)", and deploy. Friendbot pays the fees.
+2. On the **Vault ready** page, click **Save .txt** to keep the sheet code and vault address. Open the vault ledger and send 35 XLM with the passkey.
+3. In a private window, open **Recover**, paste the vault address and enter the sheet code, then start recovery. Reloading during the 60-second wait is fine.
+4. Finalize, then send 1 XLM from the private window with the replacement passkey.
 
 ---
 
@@ -57,7 +66,7 @@ npm run verify:blocks   # verifies all 19 Testnet proofs (RPC + Horizon archive 
 | **Working product** | `30 pts` | Live HTTPS console ([`lifeboat-stellar.vercel.app`](https://lifeboat-stellar.vercel.app)) + deterministic offline replay (`?preview=mock`); `npm run verify:blocks` confirms 19/19 live Testnet v2 proofs (RPC + archival Horizon fallback) across 3 deployed showcase vaults (`Main`, `Evacuation`, `Recovery`) extended `+3,000,000` ledgers; CI green (`stellar contract build`, `cargo test --workspace`, `npm test`, `npm run build`). |
 | **Innovation** | `25 pts` | First-principles asymmetric custody pairing Protocol 30 ("Bell") native `ml_dsa_44/65/87_verify` ([`mldsa-verifier`](./contracts/mldsa-verifier/src/lib.rs)) with WebAuthn L3 `secp256r1` inside `CustomAccountInterface::__check_auth`, a 25-bucket rolling window eliminating fixed-window `2x` boundary bursts, single-key fault-isolated `evacuate()`, and anti-squatting `lifeboat-factory` bound salts. |
 | **Market fit** | `25 pts` | Targets Stellar treasury operators, long-horizon holders, and wallet builders with instant device passkeys for daily spending, rejection of passkey-only `approve()` calls, printable offline `8x7` Crockford Base32 + SVG QR sheets ([`recoverySheet.ts`](./src/keys/recoverySheet.ts)), and `< 2%` Protocol 30 CPU budget (`0.0014410` to `0.0019641 XLM` Testnet fees). |
-| **Code quality** | `20 pts` | Modular Rust workspace (`lifeboat-types`, `mldsa-verifier`, `lifeboat-factory`, `lifeboat-account` split across `allowance.rs`, `webauthn.rs`, `recovery.rs`, `lifeboat.rs`, `policy.rs`); single-source [`policy-matrix.json`](./policy-matrix.json) verified across `21 x 4 = 84` auth cells, 7 threat scenarios, and `1,000`-case `proptest` (`14/14` Rust tests, `11/11` Vitest tests, `0` warnings, [`LICENSE`](./LICENSE)). |
+| **Code quality** | `20 pts` | Modular Rust workspace (`lifeboat-types`, `mldsa-verifier`, `lifeboat-factory`, `lifeboat-account` split across `allowance.rs`, `webauthn.rs`, `recovery.rs`, `lifeboat.rs`, `policy.rs`); single-source [`policy-matrix.json`](./policy-matrix.json) verified across `21 x 4 = 84` auth cells, 7 threat scenarios, and `1,000`-case `proptest` (`14/14` Rust tests, `20/20` Vitest tests, `0` warnings, [`LICENSE`](./LICENSE)). |
 
 ---
 
@@ -190,6 +199,7 @@ npm run demo
 - **Testnet prototype:** The contracts have not been independently audited. Do not use them with real funds.
 - **Passkey testing:** The 19 recorded proofs use software P-256 test keys. The browser WebAuthn flow was tested with Chromium's virtual authenticator, not yet with a physical device. Device passkeys need `localhost` or HTTPS.
 - **Public test keys:** The showcase passkeys are throwaway Testnet fixtures derived from fixed strings in `scripts/e2e-testnet.mjs`. They were never secret and control no real funds, but anyone can sign with them. If someone freezes or evacuates the main vault, its balance or status will change and `verify:blocks` will print a warning if it is frozen. The 19 recorded transactions are checked first and are unaffected.
+- **Browser storage:** Vaults created in the console with a simulated passkey keep that passkey's private key in this browser's `localStorage` so they survive a reload. A pending recovery stores its replacement passkey the same way. Device passkeys store only the public key and credential ID.
 - **Test EURC:** The EURC in the showcase vaults is a Testnet token issued by this project. It is not Circle's EURC and has no value.
 - **Short demo delays:** Showcase and console-created vaults use 60-second recovery and Lifeboat-change delays. Production vaults need much longer delays so the owner has time to react.
 - **Evacuation scope:** `evacuate` moves the spend token (XLM here) and up to 8 registered tokens. Failed token transfers are skipped. A `G...` Lifeboat address needs a trustline for each issued asset.

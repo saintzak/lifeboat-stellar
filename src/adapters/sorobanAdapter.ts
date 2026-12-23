@@ -28,6 +28,7 @@ import {
   simulateReadOnly,
   SorobanPolicyError,
   submitStandardInvocation,
+  type TxReceipt,
 } from "../lib/soroban/lifeboatClient.ts";
 import {
   encodeI128,
@@ -49,44 +50,22 @@ import type {
   SendTxRequest,
   VaultAdapter,
 } from "./VaultAdapter.ts";
+import {
+  browserStore,
+  loadActiveVault,
+  loadPendingReplacements,
+  loadUserVaults,
+  loadWatchedVaults,
+  reconcilePendingReplacement,
+  saveActiveVault,
+  savePendingReplacements,
+  saveUserVault,
+  saveWatchedVaults,
+  type StoredUserVault,
+} from "./localVaultStore.ts";
 import { PUBLIC_PREVIEW_PQ_SHA256 } from "./mockAdapter.ts";
 
-const LOCAL_VAULTS_KEY = "lifeboat.v2.testnet.vaults";
 const SESSION_FEE_PAYER_KEY = "lifeboat.v2.testnet.feepayer";
-
-interface StoredUserVault {
-  vaultAddress: string;
-  label: string;
-  passkey: PasskeyIdentity;
-  lifeboatAddress: string;
-  extraTokenId?: string;
-}
-
-function loadUserVaults(): StoredUserVault[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = window.localStorage.getItem(LOCAL_VAULTS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as StoredUserVault[];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveUserVault(entry: StoredUserVault): void {
-  if (typeof window === "undefined") return;
-  const existing = loadUserVaults().filter((v) => v.vaultAddress !== entry.vaultAddress);
-  existing.unshift(entry);
-  window.localStorage.setItem(LOCAL_VAULTS_KEY, JSON.stringify(existing));
-}
-
-function updateStoredVaultPasskey(vaultAddress: string, passkey: PasskeyIdentity): void {
-  if (typeof window === "undefined") return;
-  const existing = loadUserVaults();
-  const next = existing.map((v) => (v.vaultAddress === vaultAddress ? { ...v, passkey } : v));
-  window.localStorage.setItem(LOCAL_VAULTS_KEY, JSON.stringify(next));
-}
 
 function loadOrCreateFeePayer(): Keypair {
   if (typeof window !== "undefined") {
@@ -103,6 +82,27 @@ function loadOrCreateFeePayer(): Keypair {
     }
   }
   return Keypair.random();
+}
+
+const NO_LOCAL_PASSKEY_MESSAGE =
+  "This browser has no passkey for this vault. Create your own under New vault, or recover this one with its offline sheet.";
+const REPLACED_PASSKEY_MESSAGE =
+  "This browser's passkey was replaced on-chain by a recovery. Recover again with the offline sheet to sign here.";
+
+function nowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function assertSheetMatches(sheet: DerivedPqKeypair, snap: VaultSnapshot): void {
+  if (sheet.sha256Hex !== snap.status.offlineKey.pubkeySha256Hex) {
+    throw new Error("This recovery sheet does not match the vault's offline key.");
+  }
+}
+
+function assertStellarAddress(value: string, role: string): void {
+  if (!StrKey.isValidEd25519PublicKey(value) && !StrKey.isValidContract(value)) {
+    throw new Error(`${role} must be a valid Stellar G... or C... address.`);
+  }
 }
 
 const FRIENDLY_STEP_TITLES: Record<number, string> = {
@@ -196,13 +196,19 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
   const xlmSac = nativeXlmSacId();
   const extraTokenId = (manifest as ProofManifestV2 & { extraTokenId?: string }).extraTokenId;
   const feePayer = loadOrCreateFeePayer();
+  const store = browserStore();
 
   const userVaults = new Map<string, StoredUserVault>();
-  for (const v of loadUserVaults()) {
+  for (const v of loadUserVaults(store)) {
     userVaults.set(v.vaultAddress, v);
   }
 
-  const pendingReplacements = new Map<string, PasskeyIdentity>();
+  const pendingReplacements = loadPendingReplacements(store);
+  const watchedVaults = loadWatchedVaults(store);
+  for (const id of pendingReplacements.keys()) {
+    if (!watchedVaults.includes(id) && !userVaults.has(id)) watchedVaults.push(id);
+  }
+  const onchainPasskeys = new Map<string, string>();
   const logsByVault = seedLogsFromManifest(manifest);
 
   const showcaseEntries: Array<{ id: string; label: string; badge: string }> = [
@@ -223,12 +229,16 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
     },
   ].filter((v) => v.id.startsWith("C"));
 
+  const isShowcase = (id: string) => showcaseEntries.some((s) => s.id === id);
+  const isKnownVault = (id: string) =>
+    userVaults.has(id) || watchedVaults.includes(id) || isShowcase(id);
+
+  const savedActive = loadActiveVault(store);
   let activeId =
+    (savedActive !== null && isKnownVault(savedActive) ? savedActive : undefined) ??
     userVaults.keys().next().value ??
     showcaseEntries[0]?.id ??
     manifest.showcaseVaults.main.address;
-
-  const isShowcase = (id: string) => showcaseEntries.some((s) => s.id === id);
 
   function vaultLabel(id: string): string {
     const u = userVaults.get(id);
@@ -237,12 +247,56 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
     return s ? s.label : `Vault ${middleTruncate(id, 4, 4)}`;
   }
 
+  function hasLocalSigner(vaultId: string): boolean {
+    const stored = userVaults.get(vaultId);
+    if (!stored) return false;
+    const onchain = onchainPasskeys.get(vaultId);
+    return onchain === undefined || onchain === stored.passkey.pubkeyHex.toLowerCase();
+  }
+
   function requireLocalPasskey(vaultId: string): PasskeyIdentity {
     const stored = userVaults.get(vaultId);
-    if (stored?.passkey) return stored.passkey;
-    throw new Error(
-      "This Testnet showcase vault is read-only from another browser. Create your own live Testnet vault under New vault to sign transactions with your passkey.",
-    );
+    if (!stored) throw new Error(NO_LOCAL_PASSKEY_MESSAGE);
+    if (!hasLocalSigner(vaultId)) throw new Error(REPLACED_PASSKEY_MESSAGE);
+    return stored.passkey;
+  }
+
+  function rememberActive(id: string): void {
+    activeId = id;
+    saveActiveVault(store, id);
+    if (!userVaults.has(id) && !isShowcase(id) && !watchedVaults.includes(id)) {
+      watchedVaults.unshift(id);
+      saveWatchedVaults(store, watchedVaults);
+    }
+  }
+
+  function setPendingReplacement(vaultId: string, passkey: PasskeyIdentity): void {
+    pendingReplacements.set(vaultId, { passkey, createdAtSec: nowSeconds() });
+    savePendingReplacements(store, pendingReplacements);
+  }
+
+  function clearPendingReplacement(vaultId: string): void {
+    if (pendingReplacements.delete(vaultId)) {
+      savePendingReplacements(store, pendingReplacements);
+    }
+  }
+
+  function adoptPasskey(vaultId: string, passkey: PasskeyIdentity, lifeboatAddress: string): void {
+    const next: StoredUserVault = {
+      vaultAddress: vaultId,
+      label: userVaults.get(vaultId)?.label ?? "Recovered vault",
+      passkey,
+      lifeboatAddress,
+      extraTokenId,
+    };
+    userVaults.set(vaultId, next);
+    saveUserVault(store, next);
+    clearPendingReplacement(vaultId);
+    const idx = watchedVaults.indexOf(vaultId);
+    if (idx >= 0) {
+      watchedVaults.splice(idx, 1);
+      saveWatchedVaults(store, watchedVaults);
+    }
   }
 
   async function ensureBrowserFeePayerFunded() {
@@ -260,6 +314,14 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
       getXlmBalanceStroops(id, server),
       getLatestLedgerInfo(server),
     ]);
+
+    onchainPasskeys.set(id, status.passkey.pubkeyHex.toLowerCase());
+    const pending = pendingReplacements.get(id);
+    if (pending) {
+      const verdict = reconcilePendingReplacement(pending, status, nowSeconds());
+      if (verdict === "adopt") adoptPasskey(id, pending.passkey, status.lifeboat.address);
+      if (verdict === "drop") clearPendingReplacement(id);
+    }
 
     const extraBalances: VaultSnapshot["extraBalances"] = [];
     for (const tok of status.sweepTokens) {
@@ -305,16 +367,29 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
         label: u.label,
         badge: "Your Testnet vault",
       }));
-      const showcaseOpts = showcaseEntries.map((s) => ({
-        id: s.id,
-        label: s.label,
-        badge: s.badge,
-      }));
-      return [...userOpts, ...showcaseOpts];
+      const watchedOpts = watchedVaults
+        .filter((id) => !userVaults.has(id) && !isShowcase(id))
+        .map((id) => ({ id, label: vaultLabel(id), badge: "Loaded by address" }));
+      const showcaseOpts = showcaseEntries
+        .filter((s) => !userVaults.has(s.id))
+        .map((s) => ({ id: s.id, label: s.label, badge: s.badge }));
+      return [...userOpts, ...watchedOpts, ...showcaseOpts];
     },
+    hasLocalSigner,
     async selectVault(id: string) {
-      activeId = id;
-      return fetchSnapshot(id);
+      const target = id.trim().toUpperCase();
+      if (!StrKey.isValidContract(target)) {
+        throw new Error("Enter a valid vault contract address starting with C.");
+      }
+      let snapshot: VaultSnapshot;
+      try {
+        snapshot = await fetchSnapshot(target);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(`Could not read a Lifeboat vault at ${middleTruncate(target, 6, 6)} on Testnet. ${reason}`);
+      }
+      rememberActive(target);
+      return snapshot;
     },
     async getSnapshot(vaultId?: string) {
       return fetchSnapshot(vaultId ?? activeId);
@@ -392,8 +467,8 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
         extraTokenId,
       };
       userVaults.set(deployed.vaultAddress, stored);
-      saveUserVault(stored);
-      activeId = deployed.vaultAddress;
+      saveUserVault(store, stored);
+      rememberActive(deployed.vaultAddress);
 
       const nowSec = Math.floor(Date.now() / 1000);
       appendLog(deployed.vaultAddress, {
@@ -441,6 +516,7 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
       });
     },
     async send(req: SendTxRequest): Promise<ActionReceiptResult> {
+      assertStellarAddress(req.recipient, "Recipient");
       const targetId = activeId;
       const nowSec = Math.floor(Date.now() / 1000);
       const snapshotBefore = await fetchSnapshot(targetId);
@@ -461,7 +537,7 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
         throw new Error("Recovery sheet does not match this vault's configured offline key.");
       }
 
-      if (req.forcePasskeyOnly && !userVaults.get(targetId)) {
+      if (req.forcePasskeyOnly && !hasLocalSigner(targetId)) {
         const expectedCode = st.frozen && req.action === "transfer" ? 20 : 7;
         const expectedName = expectedCode === 20 ? "PasskeyFrozen" : "QuantumCoSignRequired";
         const preferredStep = st.frozen
@@ -616,8 +692,11 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
       const nowSec = Math.floor(Date.now() / 1000);
       const snap = await fetchSnapshot(targetId);
       const passkey = keyChoice === "passkey" ? requireLocalPasskey(targetId) : undefined;
-      if (keyChoice === "offline" && !offlineSecret) {
-        throw new Error("Offline recovery sheet required to freeze with offline key.");
+      if (keyChoice === "offline") {
+        if (!offlineSecret) {
+          throw new Error("Offline recovery sheet required to freeze with offline key.");
+        }
+        assertSheetMatches(offlineSecret, snap);
       }
       await ensureBrowserFeePayerFunded();
       const receipt = await invokeWithLifeboatAuth({
@@ -654,6 +733,7 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
       const targetId = activeId;
       const nowSec = Math.floor(Date.now() / 1000);
       const snap = await fetchSnapshot(targetId);
+      assertSheetMatches(offlineSecret, snap);
       const passkey = requireLocalPasskey(targetId);
       await ensureBrowserFeePayerFunded();
       const receipt = await invokeWithLifeboatAuth({
@@ -691,8 +771,11 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
       const nowSec = Math.floor(Date.now() / 1000);
       const snap = await fetchSnapshot(targetId);
       const passkey = keyChoice === "passkey" ? requireLocalPasskey(targetId) : undefined;
-      if (keyChoice === "offline" && !offlineSecret) {
-        throw new Error("Offline recovery sheet required to evacuate with offline key.");
+      if (keyChoice === "offline") {
+        if (!offlineSecret) {
+          throw new Error("Offline recovery sheet required to evacuate with offline key.");
+        }
+        assertSheetMatches(offlineSecret, snap);
       }
       await ensureBrowserFeePayerFunded();
       const receipt = await invokeWithLifeboatAuth({
@@ -728,10 +811,13 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
     },
     async initiateRecovery(offlineSecret, passkeyMode) {
       const targetId = activeId;
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = nowSeconds();
       const snap = await fetchSnapshot(targetId);
-      if (offlineSecret.sha256Hex !== snap.status.offlineKey.pubkeySha256Hex) {
-        throw new Error("Recovery sheet does not match this vault's offline key.");
+      assertSheetMatches(offlineSecret, snap);
+      if (snap.status.recovery) {
+        throw new Error(
+          "A recovery is already pending on this vault. Finalize it after the timelock, or veto it with the active passkey.",
+        );
       }
       const replacement =
         passkeyMode === "hardware"
@@ -739,26 +825,33 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
           : createVirtualPasskey("Replacement Virtual Passkey");
 
       await ensureBrowserFeePayerFunded();
-      const receipt = await invokeWithLifeboatAuth({
-        server,
-        feePayer,
-        contractId: targetId,
-        method: "initiate_recovery",
-        args: [
-          encodePasskeySignerV2({
-            pubkey65: hexToBytes(replacement.pubkeyHex),
-            credId: hexToBytes(replacement.credIdHex),
-          }),
-        ],
-        authConfig: {
-          vaultAddress: targetId,
-          mode: "pq_only",
-          pqSecretKeyHex: offlineSecret.secretKeyHex,
-          pqTier: snap.status.offlineKey.tier,
-        },
-      });
+      // Saved before submitting so a reload mid-transaction cannot strand the replacement key.
+      setPendingReplacement(targetId, replacement);
+      let receipt: TxReceipt;
+      try {
+        receipt = await invokeWithLifeboatAuth({
+          server,
+          feePayer,
+          contractId: targetId,
+          method: "initiate_recovery",
+          args: [
+            encodePasskeySignerV2({
+              pubkey65: hexToBytes(replacement.pubkeyHex),
+              credId: hexToBytes(replacement.credIdHex),
+            }),
+          ],
+          authConfig: {
+            vaultAddress: targetId,
+            mode: "pq_only",
+            pqSecretKeyHex: offlineSecret.secretKeyHex,
+            pqTier: snap.status.offlineKey.tier,
+          },
+        });
+      } catch (err) {
+        if (err instanceof SorobanPolicyError) clearPendingReplacement(targetId);
+        throw err;
+      }
 
-      pendingReplacements.set(targetId, replacement);
       const nextSnap = await fetchSnapshot(targetId);
       const eta = nextSnap.status.recovery?.etaTimestamp ?? nowSec + snap.status.policy.recoveryDelaySecs;
       const entry: VaultLogEntry = {
@@ -798,7 +891,7 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
           passkey,
         },
       });
-      pendingReplacements.delete(targetId);
+      clearPendingReplacement(targetId);
       const entry: VaultLogEntry = {
         id: `tx-veto-${receipt.hash.slice(0, 8)}`,
         timestamp: new Date(nowSec * 1000).toISOString(),
@@ -817,7 +910,7 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
     },
     async finalizeRecovery() {
       const targetId = activeId;
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = nowSeconds();
       await ensureBrowserFeePayerFunded();
       const receipt = await submitStandardInvocation({
         server,
@@ -826,11 +919,8 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
         method: "finalize_recovery",
         args: [],
       });
-      const rep = pendingReplacements.get(targetId);
-      if (rep) {
-        updateStoredVaultPasskey(targetId, rep);
-        pendingReplacements.delete(targetId);
-      }
+      const snapshot = await fetchSnapshot(targetId);
+      const signsHere = hasLocalSigner(targetId);
       const entry: VaultLogEntry = {
         id: `tx-fin-${receipt.hash.slice(0, 8)}`,
         timestamp: new Date(nowSec * 1000).toISOString(),
@@ -842,10 +932,12 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
         ledger: receipt.ledger,
         txHash: receipt.hash,
         explorerUrl: receipt.explorerUrl,
-        detail: "Replaced active passkey while preserving frozen state and rolling cap",
+        detail: signsHere
+          ? "Replacement passkey is active and saved in this browser. Freeze state and rolling allowance were kept."
+          : "Replacement passkey is active on-chain, but this browser does not hold it. Freeze state and rolling allowance were kept.",
       };
       appendLog(targetId, entry);
-      return { logEntry: entry, snapshot: await fetchSnapshot(targetId) };
+      return { logEntry: entry, snapshot };
     },
     async rotateOfflineKey(newOfflineKey: DerivedPqKeypair, currentOfflineKey?: DerivedPqKeypair) {
       const targetId = activeId;
@@ -893,6 +985,8 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
       const targetId = activeId;
       const nowSec = Math.floor(Date.now() / 1000);
       const snap = await fetchSnapshot(targetId);
+      assertStellarAddress(newLifeboat, "Lifeboat destination");
+      assertSheetMatches(offlineSecret, snap);
       const passkey = requireLocalPasskey(targetId);
       await ensureBrowserFeePayerFunded();
       const receipt = await invokeWithLifeboatAuth({
@@ -930,8 +1024,11 @@ export function createSorobanVaultAdapter(manifest: ProofManifestV2): VaultAdapt
       const nowSec = Math.floor(Date.now() / 1000);
       const snap = await fetchSnapshot(targetId);
       const passkey = keyChoice === "passkey" ? requireLocalPasskey(targetId) : undefined;
-      if (keyChoice === "offline" && !offlineSecret) {
-        throw new Error("Offline recovery sheet required.");
+      if (keyChoice === "offline") {
+        if (!offlineSecret) {
+          throw new Error("Offline recovery sheet required.");
+        }
+        assertSheetMatches(offlineSecret, snap);
       }
       await ensureBrowserFeePayerFunded();
       const receipt = await invokeWithLifeboatAuth({
