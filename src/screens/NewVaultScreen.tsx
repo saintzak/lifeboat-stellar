@@ -237,6 +237,11 @@ export function NewVaultScreen({
                     ? "Preview only. No account was created and it holds no funds. On Testnet, this is the one time you would see this key."
                     : `Save this now. It is shown only once, and without it anything abandon ship sends to ${middleTruncate(deployedReceipt.lifeboatAddress, 6, 6)} is lost.`}
                 </p>
+                {!isMock && (
+                  <p className="mt-1.5 text-[12px] font-medium text-[var(--refused)]">
+                    Keep it apart from your phone and recovery sheet. Anyone with this key and either of those can take everything in the vault at once, with no limit or delay.
+                  </p>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2 text-[12px]">
                 <button
@@ -270,6 +275,7 @@ export function NewVaultScreen({
                   onClick={() => {
                     const body = [
                       "LIFEBOAT DESTINATION TESTNET SECRET KEY (KEEP OFFLINE)",
+                      "Store this apart from your phone and recovery sheet. With either one, this key can empty the vault.",
                       `Lifeboat Public: ${deployedReceipt.lifeboatAddress}`,
                       `Lifeboat Secret: ${deployedReceipt.generatedLifeboatSecret}`,
                       `Bound Vault: ${deployedReceipt.vaultAddress}`,
@@ -500,7 +506,7 @@ export function NewVaultScreen({
                 Hardware WebAuthn passkey
               </div>
               <p className="mt-1 text-[13px] text-[var(--ink-2)]">
-                Creates a real resident credential via Touch ID, Windows Hello, or security key (requires localhost or HTTPS).
+                Creates a real resident credential with Face ID, Touch ID, an Android screen lock, Windows Hello on Windows 11 (22H2 or later), or a security key. Needs HTTPS or localhost.
               </p>
             </button>
           </div>
@@ -536,7 +542,7 @@ export function NewVaultScreen({
             </div>
           </div>
 
-          <RecoverySheetCard offlineKey={offlineKey} />
+          <RecoverySheetCard offlineKey={offlineKey} copyGroup4 />
 
           <div
             className="no-print p-4"

@@ -5,6 +5,7 @@ import {
   renderRecoverySheetQrSvg,
   type DerivedPqKeypair,
 } from "../keys/recoverySheet.ts";
+import { CopyButton } from "./CopyButton.tsx";
 import { SealDisc } from "./Marks.tsx";
 
 interface RecoverySheetCardProps {
@@ -12,6 +13,8 @@ interface RecoverySheetCardProps {
   vaultAddress?: string;
   /** Fits a dialog: drops the QR code on screen but keeps it on paper. */
   compact?: boolean;
+  /** Adds a copy button to Group 4, for screens that ask the user to enter it. */
+  copyGroup4?: boolean;
   /** Called after the sheet is written to a file. Printing cannot be confirmed by the browser. */
   onSaved?: () => void;
 }
@@ -20,6 +23,7 @@ export function RecoverySheetCard({
   offlineKey,
   vaultAddress,
   compact = false,
+  copyGroup4 = false,
   onSaved,
 }: RecoverySheetCardProps) {
   const [qrSvg, setQrSvg] = useState<string>("");
@@ -138,7 +142,7 @@ export function RecoverySheetCard({
             {groups.map((grp, idx) => (
               <div
                 key={idx}
-                className="px-2.5 py-2"
+                className="relative px-2.5 py-2"
                 style={{
                   backgroundColor: "var(--paper)",
                   border: "1px solid var(--rule)",
@@ -149,6 +153,13 @@ export function RecoverySheetCard({
                 <div className="slashed-zero mt-0.5 font-ledger-mono text-[13px] font-medium tracking-wide text-[var(--ink)]">
                   {grp}
                 </div>
+                {copyGroup4 && idx === 3 && (
+                  <CopyButton
+                    value={grp}
+                    label="Copy Group 4"
+                    className="no-print absolute inset-y-0 right-0 w-[40px] text-[var(--ink-2)]"
+                  />
+                )}
               </div>
             ))}
           </div>

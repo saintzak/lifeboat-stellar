@@ -1330,6 +1330,20 @@ export function VaultScreen({
           </a>
         </div>
 
+        {!isMock && !snapshot.isDemo && (
+          <p className="mt-1 text-[13px] text-[var(--ink-2)]">
+            Lists only what you did since opening this page.{" "}
+            <a
+              href={`https://stellar.expert/explorer/testnet/contract/${snapshot.vaultAddress}`}
+              target="_blank"
+              rel="noreferrer"
+              className="underline underline-offset-2 hover:text-[var(--ink)]"
+            >
+              See the full history on Stellar Expert
+            </a>
+          </p>
+        )}
+
         <div className="mt-3 divide-y divide-[var(--rule)] border-t border-[var(--rule)]">
           {sortedLogs.length === 0 ? (
             <div className="py-5 text-[14px] text-[var(--ink-2)]">
@@ -1615,6 +1629,7 @@ export function VaultScreen({
                 offlineKey={rotatedCandidate}
                 vaultAddress={snapshot.vaultAddress}
                 compact
+                copyGroup4
               />
             </div>
           )}

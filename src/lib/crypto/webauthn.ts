@@ -154,6 +154,13 @@ export function signChallengeWithVirtualPasskey(
   };
 }
 
+/** Browsers report a closed, timed out or unsupported prompt with one vague NotAllowedError. */
+function explainClosedPrompt(message: string) {
+  return (err: unknown): never => {
+    throw err instanceof DOMException && err.name === "NotAllowedError" ? new Error(message) : err;
+  };
+}
+
 export async function createHardwarePasskey(label = "Lifeboat Passkey"): Promise<PasskeyIdentity> {
   if (typeof window === "undefined" || !window.PublicKeyCredential || !navigator.credentials) {
     throw new Error("WebAuthn hardware passkeys are unavailable in this environment.");
@@ -176,7 +183,11 @@ export async function createHardwarePasskey(label = "Lifeboat Passkey"): Promise
       },
       timeout: 60_000,
     },
-  })) as PublicKeyCredential | null;
+  }).catch(
+    explainClosedPrompt(
+      "No passkey was created. Nothing was submitted. Try again, or use a phone or a security key. Windows Hello needs Windows 11 22H2 or later.",
+    ),
+  )) as PublicKeyCredential | null;
 
   if (!cred) {
     throw new Error("Passkey registration was cancelled.");
@@ -214,7 +225,9 @@ export async function signChallengeWithHardwarePasskey(
       userVerification: "required",
       timeout: 60_000,
     },
-  })) as PublicKeyCredential | null;
+  }).catch(
+    explainClosedPrompt("The passkey prompt was closed or timed out. Nothing was submitted, so you can try again."),
+  )) as PublicKeyCredential | null;
 
   if (!cred) {
     throw new Error("Passkey signature prompt was cancelled.");

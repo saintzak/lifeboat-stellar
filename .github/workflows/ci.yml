@@ -14,7 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # The deployed contracts were built with this version. Another one changes the WASM hashes.
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32v1-none
       - uses: Swatinem/rust-cache@v2
@@ -27,6 +28,13 @@ jobs:
           stellar --version
       - name: Build release WASM contracts
         run: stellar contract build
+      - name: Compare WASM hashes with the deployed contracts
+        run: |
+          cd target/wasm32v1-none/release
+          sha256sum mldsa_verifier.wasm lifeboat_factory.wasm lifeboat_account.wasm | tee /dev/stderr | cut -d' ' -f1 | sort > /tmp/built
+          jq -r '.contracts[].wasmHash' "$GITHUB_WORKSPACE/src/deployments/testnet-proofs.json" | sort > /tmp/deployed
+          test "$(wc -l < /tmp/deployed)" -eq 3
+          diff /tmp/built /tmp/deployed
       - name: Run Rust workspace tests
         run: cargo test --workspace
 

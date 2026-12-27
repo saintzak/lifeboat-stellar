@@ -90,7 +90,7 @@ export function TopNavBar({
 
         <nav className="flex flex-wrap items-center gap-3 sm:gap-5 text-[13px]">
           <span
-            className={`${isMock ? "inline-flex" : "hidden sm:inline-flex"} items-center gap-1.5 tnum`}
+            className="inline-flex items-center gap-1.5 tnum"
             style={{ color: isInspector ? "var(--engine-ink-2)" : "var(--ink-2)" }}
           >
             <span
@@ -107,9 +107,12 @@ export function TopNavBar({
               }}
             />
             <span>
-              {isMock
-                ? "Simulated preview"
-                : `Testnet${latestLedger ? ` · #${new Intl.NumberFormat("en-US").format(latestLedger)}` : ""}`}
+              {isMock ? "Simulated preview" : "Testnet"}
+              {!isMock && latestLedger ? (
+                <span className="hidden sm:inline">
+                  {` · #${new Intl.NumberFormat("en-US").format(latestLedger)}`}
+                </span>
+              ) : null}
             </span>
           </span>
 

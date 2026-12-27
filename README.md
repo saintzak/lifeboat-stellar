@@ -55,7 +55,7 @@ npm run demo
 
 ## Who Lifeboat Is For
 
-- **Treasury Operators & Long-Horizon Self-Custody:** Use instant device passkeys (`Touch ID`, `Windows Hello`, security keys) for operational spending capped by a true 25-bucket rolling window, while high-value transfers, `approve()` spender allowances, and policy changes require an offline paper `ML-DSA` recovery sheet.
+- **Treasury Operators & Long-Horizon Self-Custody:** Use instant device passkeys (`Face ID`, `Touch ID`, Android, `Windows Hello` on Windows 11 22H2 or later, security keys) for operational spending capped by a true 25-bucket rolling window, while high-value transfers, `approve()` spender allowances, and policy changes require an offline paper `ML-DSA` recovery sheet.
 - **Wallet & Consumer App Builders on Stellar:** Forkable reference architecture for non-custodial recovery and rejection of passkey-only `approve()` calls without running a backend co-signer. Deploy vaults with anti-squatting `predict_address` bound salts via [`lifeboat-factory`](./contracts/lifeboat-factory/src/lib.rs).
 - **Soroban Protocol 30 Engineers:** Stateless FIPS 204 verification for `ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87` via [`mldsa-verifier`](./contracts/mldsa-verifier/src/lib.rs).
 
@@ -66,9 +66,9 @@ npm run demo
 | Official Criterion | Weight | Concrete Proof & Verifiable Location |
 |---|---:|---|
 | **Working product** | `30 pts` | Live HTTPS console ([`lifeboat-stellar.vercel.app`](https://lifeboat-stellar.vercel.app)) + deterministic offline replay (`?preview=mock`); `npm run verify:blocks` confirms 19/19 live Testnet v2 proofs (RPC + archival Horizon fallback) across 3 deployed showcase vaults (`Main`, `Evacuation`, `Recovery`) extended `+3,000,000` ledgers; CI green (`stellar contract build`, `cargo test --workspace`, `npm test`, `npm run build`). |
-| **Innovation** | `25 pts` | First-principles asymmetric custody pairing Protocol 30 ("Bell") native `ml_dsa_44/65/87_verify` ([`mldsa-verifier`](./contracts/mldsa-verifier/src/lib.rs)) with WebAuthn L3 `secp256r1` inside `CustomAccountInterface::__check_auth`, a 25-bucket rolling window eliminating fixed-window `2x` boundary bursts, single-key fault-isolated `evacuate()`, and anti-squatting `lifeboat-factory` bound salts. |
+| **Innovation** | `25 pts` | First-principles asymmetric custody pairing Protocol 30 ("Bell") native `ml_dsa_44/65/87_verify` with WebAuthn L3 `secp256r1` inside `CustomAccountInterface::__check_auth` ([`lifeboat-account`](./contracts/lifeboat-account/src/lib.rs)), a 25-bucket rolling window eliminating fixed-window `2x` boundary bursts, single-key fault-isolated `evacuate()`, and anti-squatting `lifeboat-factory` bound salts. |
 | **Market fit** | `25 pts` | Targets Stellar treasury operators, long-horizon holders, and wallet builders with instant device passkeys for daily spending, rejection of passkey-only `approve()` calls, printable offline `8x7` Crockford Base32 + SVG QR sheets ([`recoverySheet.ts`](./src/keys/recoverySheet.ts)), and at most `2.07%` of the Protocol 30 CPU budget declared by any recorded transaction (`0.0014410 XLM` for the passkey send, `0.0019641 XLM` for the dual-key send). |
-| **Code quality** | `20 pts` | Modular Rust workspace (`lifeboat-types`, `mldsa-verifier`, `lifeboat-factory`, `lifeboat-account` split across `allowance.rs`, `webauthn.rs`, `recovery.rs`, `lifeboat.rs`, `policy.rs`); single-source [`policy-matrix.json`](./policy-matrix.json) verified across 76 authorization cells plus 2 permissionless actions, 7 threat scenarios, and `1,000`-case `proptest` (`14/14` Rust tests, `77/77` Vitest tests, `0` compiler warnings, [`LICENSE`](./LICENSE)). |
+| **Code quality** | `20 pts` | Modular Rust workspace (`lifeboat-types`, `mldsa-verifier`, `lifeboat-factory`, `lifeboat-account` split across `allowance.rs`, `webauthn.rs`, `recovery.rs`, `lifeboat.rs`, `policy.rs`); single-source [`policy-matrix.json`](./policy-matrix.json) verified across 76 authorization cells plus 2 permissionless actions, 7 threat scenarios, and `1,000`-case `proptest` (`14/14` Rust tests, `79/79` Vitest tests, `0` compiler warnings, [`LICENSE`](./LICENSE)). |
 
 ---
 
@@ -95,7 +95,7 @@ Web Console (Warm Architectural Ledger + Maritime Navy Inspector, zero backend)
    |  2) Optional offline 8x7 Crockford Base32 sheet -> deterministic ML-DSA-44/65/87 sig (ctx = "lifeboat:auth:v2")
    v
 Soroban Protocol 30 Smart Account (contracts/lifeboat-account)
-   |-- __check_auth() -> classify_auth_contexts() driven by shared policy-matrix.json
+   |-- __check_auth() -> classify_auth_contexts(), tested against shared policy-matrix.json
    |-- allowance.rs   -> 25-bucket rolling tracker (24 sub-buckets + active head; verified 1,000-case proptest)
    |-- webauthn.rs    -> strict L3 JSON prefix check + UP/UV flags + signCount clone detection + secp256r1_verify
    |-- recovery.rs    -> timelocked passkey swap preserving DataKey::Frozen & RollingSpendTracker; rotation clears pending recovery
@@ -125,6 +125,8 @@ Key architectural guarantees:
 | **8. Fixed-window boundary `2x` spend burst** | Spends at window end then immediately after reset | Tracks 24 sub-buckets plus 1 active head bucket (spends expire 24-25 hours later on a 24h window); guarantees `total_spent <= daily_limit` over any span `<= window_secs` (verified against exact timestamps across 1,000 random traces) | `proptest_25_bucket_rolling_window_never_allows_burst` (1,000 cases) |
 | **9. Factory address squatting** | Front-runs deployer with swapped signer or cap | `bound_salt` commits to all keys, policy parameters, and Lifeboat address before `deploy_contract`. The sweep-token list is not bound, so check it after deployment. | `bound_salt_prevents_squatting_and_predict_matches_deploy`, Step 3 |
 | **10. Quantum attacker breaks `secp256r1` (P-256)** | Forges passkey signatures without holding `ML-DSA` key | Reserve transfers, `token_approve()`, and rule changes still require `ML-DSA`. The forger can spend the remaining daily passkey limit, call `veto_recovery` or `cancel_lifeboat_change`, and call `freeze` or `evacuate()`, which sweeps the whole vault to `lifeboat_address`. **This only holds end to end if that address is also post-quantum.** The console's default lifeboat and all three showcase vaults use classical `G...` (`ed25519`) addresses, so an attacker who can also break `ed25519` could evacuate the vault and then take the funds. Use another Lifeboat vault (`C...`) as the destination to close this gap | `policy-matrix.json` (`evacuate`, `transfer_over_allowance`, `token_approve`), Steps 6-8, 16 |
+
+**Keep the three secrets apart.** Whoever holds the secret key of the Lifeboat address plus either vault key can call `evacuate()` and take everything, with no limit or delay. Store that key away from both the phone and the recovery sheet.
 
 ---
 
@@ -165,7 +167,7 @@ All contracts, WASMs, showcase vaults, and the test EURC SAC were extended by `3
 | Evacuation Showcase Vault | `ML-DSA-44`, Multi-asset `evacuate()` | `CADOKUMLBIFKA44S2IDF5Y42NAHBPPC7233IETKTN7LVSJPQLYUNPUM3` |
 | Recovery Showcase Vault | `ML-DSA-87`, Preserves `frozen` + cap | `CCAV6UKCPE7FUM54B7XQYWPFDVU34FJUW7GBQWKZBETZVGB72FVWK4TW` |
 
-The CI job builds all three contracts from this source with `stellar contract build`. The WASM hashes in its log match the deployed hashes in the manifest.
+The CI job builds all three contracts from this source with Rust `1.100.1` and Stellar CLI `30.0.1`, and fails if a WASM hash differs from the deployed hashes in [`testnet-proofs.json`](./src/deployments/testnet-proofs.json). Other compiler versions produce different hashes from the same source.
 
 ---
 
@@ -217,8 +219,11 @@ npm run e2e:testnet
 ## Limitations & Testnet Notice
 
 - **Testnet prototype:** The contracts have not been independently audited. Do not use them with real funds.
-- **Passkey testing:** The 19 recorded proofs use software P-256 test keys. The browser WebAuthn flow was tested with Chromium's virtual authenticator, not yet with a physical device. Device passkeys need `localhost` or HTTPS.
+- **Passkey testing:** The 19 recorded proofs use software P-256 test keys. The browser WebAuthn flow was tested with Chromium's virtual authenticator, and by hand on an iPhone with Face ID: creating a vault on the live site and sending 1 XLM from it. Device passkeys need `localhost` or HTTPS. The contract accepts only P-256 keys, and Windows Hello supports those from [Windows 11 22H2](https://learn.microsoft.com/en-us/windows/security/identity-protection/hello-for-business/webauthn-apis), so on Windows 10 use a phone or a security key.
 - **Public test keys:** The showcase passkeys are throwaway Testnet fixtures derived from fixed strings in `scripts/e2e-testnet.mjs`. They were never secret and control no real funds, but anyone can sign with them. If someone freezes or evacuates the main vault, its balance or status will change and `verify:blocks` will print a warning if it is frozen. Visitors cannot reopen a frozen showcase vault, because that also takes its offline key. The 19 recorded transactions are checked first and are unaffected.
+- **Offline key at signing time:** You type or paste the recovery sheet into the browser to use it. A compromised device or web page can read it at that moment.
+- **No alerts:** The contracts emit no events, and nothing notifies the owner when a recovery or Lifeboat change starts. The veto only helps if someone checks the vault (`get_status`) within the delay.
+- **Contract calls without a button:** `update_policy`, `set_sweep_tokens` and `rotate_passkey` exist in the contract and are covered by its tests, but the console has no screen for them yet.
 - **Browser storage:** Vaults created in the console with a simulated passkey keep that passkey's private key in this browser's `localStorage` so they survive a reload. A pending recovery stores its replacement passkey the same way. Device passkeys store only the public key and credential ID.
 - **Test EURC:** The EURC in the showcase vaults is a Testnet token issued by this project. It is not Circle's EURC and has no value.
 - **Short demo delays:** Showcase and console-created vaults use 60-second recovery and Lifeboat-change delays. Production vaults need much longer delays so the owner has time to react.

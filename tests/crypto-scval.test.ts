@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { p256 } from "@noble/curves/nist.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { Address, scValToNative, xdr } from "@stellar/stellar-sdk";
@@ -10,9 +10,11 @@ import {
 import {
   bytesToBase64Url,
   bytesToHex,
+  createHardwarePasskey,
   createVirtualPasskey,
   derToCompactLowS,
   hexToBytes,
+  signChallengeWithHardwarePasskey,
   signChallengeWithVirtualPasskey,
 } from "../src/lib/crypto/webauthn.ts";
 import {
@@ -298,5 +300,28 @@ describe("Lifeboat post-quantum & WebAuthn crypto primitives", () => {
     const err = new SorobanPolicyError("HostError: Error(Auth, InvalidAction)", eventLike, "lifeboat");
     expect(err.code).toBe(7);
     expect(err.errorName).toBe("QuantumCoSignRequired");
+  });
+});
+
+describe("device passkey prompts", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const promptFailsWith = (error: Error) => {
+    const refuse = async () => {
+      throw error;
+    };
+    vi.stubGlobal("window", { PublicKeyCredential: {}, location: { hostname: "localhost" } });
+    vi.stubGlobal("navigator", { credentials: { create: refuse, get: refuse } });
+  };
+
+  it("explains a closed prompt and says nothing was submitted", async () => {
+    promptFailsWith(new DOMException("The operation either timed out or was not allowed.", "NotAllowedError"));
+    await expect(createHardwarePasskey()).rejects.toThrow(/Nothing was submitted.*Windows 11 22H2/);
+    await expect(signChallengeWithHardwarePasskey(new Uint8Array(32), "01")).rejects.toThrow(/Nothing was submitted/);
+  });
+
+  it("keeps other browser errors unchanged", async () => {
+    promptFailsWith(new DOMException("Invalid domain", "SecurityError"));
+    await expect(createHardwarePasskey()).rejects.toThrow("Invalid domain");
   });
 });

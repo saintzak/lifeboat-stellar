@@ -1,6 +1,6 @@
-import { ArrowSquareOut, Check, Copy } from "@phosphor-icons/react";
-import { useState } from "react";
+import { ArrowSquareOut } from "@phosphor-icons/react";
 import { middleTruncate } from "../domain/format.ts";
+import { CopyButton } from "./CopyButton.tsx";
 
 interface AddressChipProps {
   value: string;
@@ -17,18 +17,6 @@ export function AddressChip({
   explorerUrl,
   surface = "paper",
 }: AddressChipProps) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1200);
-    } catch {
-      // Clipboard unavailable in restricted browser contexts
-    }
-  };
-
   const borderCol = surface === "inspector" ? "var(--engine-rule)" : "var(--rule)";
   const bgCol = surface === "inspector" ? "var(--engine-bg)" : "var(--paper-raised)";
   const textCol = surface === "inspector" ? "var(--engine-ink)" : "var(--ink)";
@@ -64,14 +52,7 @@ export function AddressChip({
     >
       <span className="truncate">{middleTruncate(value, head, tail)}</span>
       <span className="-mx-1.5 -my-1.5 inline-flex shrink-0" style={{ color: mutedCol }}>
-        <button
-          type="button"
-          onClick={() => void handleCopy()}
-          aria-label={`Copy ${middleTruncate(value, 4, 4)}`}
-          className="inline-flex h-[24px] w-[24px] items-center justify-center transition hover:opacity-80"
-        >
-          {copied ? <Check size={12} weight="bold" /> : <Copy size={12} />}
-        </button>
+        <CopyButton value={value} label={`Copy ${middleTruncate(value, 4, 4)}`} />
         {explorerUrl && (
           <a
             href={explorerUrl}
