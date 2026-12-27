@@ -45,17 +45,3 @@ export function SealDisc({ size = 10 }: { size?: number }) {
     />
   );
 }
-
-export function LifeboatGlyph({ className = "h-4 w-4" }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 18 18" fill="none" className={className} aria-hidden="true">
-      <path
-        d="M2 10.5H16L13.8 14.5H4.2L2 10.5Z"
-        stroke="currentColor"
-        strokeWidth="1.45"
-        strokeLinejoin="round"
-      />
-      <path d="M9 3.5V10.5M9 5L13 8.2" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-    </svg>
-  );
-}

@@ -150,12 +150,11 @@ fn case2_compromised_offline_sheet_veto_and_rotate() {
         RecoveryStateV2::None
     ));
 
-    // Re-initiate recovery then test rotation clears pending recovery + proves StaleRecoveryKey (#18).
+    // Start recovery again: rotating the offline key must clear it.
     h.env.mock_all_auths();
     client(&h).initiate_recovery(&attacker_passkey);
     h.env.set_auths(&[]);
 
-    // Also advance time past ETA so rotate + new recovery stale check is cleanly verifiable.
     let new_pq = TestPqKeypair::from_seed(TestPqTier::Dsa65, 0x88);
     let new_pq_pk = new_pq.public_key(&h.env);
     let mut rot_args = SorobanVec::new(&h.env);
@@ -178,13 +177,31 @@ fn case2_compromised_offline_sheet_veto_and_rotate() {
         RecoveryStateV2::None
     ));
 
-    // Old offline sheet is now rejected with PqTierMismatch / host trap, while new offline key works.
-    let old_sig = LifeboatSignatureV2 {
+    // The replaced ML-DSA-65 key signs a valid message, but it no longer opens the reserve.
+    let reserve_payload = [0x20u8; 32];
+    let replaced_key_sig = LifeboatSignatureV2 {
+        passkey: PasskeyAuth::WebAuthn(sign_webauthn(&h.env, &h.sk, &reserve_payload)),
+        pq: h.pq.sign(&h.env, &reserve_payload),
+    };
+    let replaced_key_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        call_check_auth(&h, reserve_payload, replaced_key_sig, make_transfer_ctx(&h, 500_0000000))
+    }));
+    assert!(!matches!(replaced_key_result, Ok(Ok(()))));
+
+    // The new key signs the same transfer successfully, so the refusal above is about the key.
+    let new_key_sig = LifeboatSignatureV2 {
+        passkey: PasskeyAuth::WebAuthn(sign_webauthn(&h.env, &h.sk, &reserve_payload)),
+        pq: new_pq.sign(&h.env, &reserve_payload),
+    };
+    call_check_auth(&h, reserve_payload, new_key_sig, make_transfer_ctx(&h, 500_0000000)).unwrap();
+
+    // A signature from another ML-DSA tier is refused before verification (#8).
+    let other_tier_sig = LifeboatSignatureV2 {
         passkey: PasskeyAuth::WebAuthn(sign_webauthn(&h.env, &h.sk, &[0x21u8; 32])),
         pq: PqAuthV2::Dsa44(BytesN::from_array(&h.env, &[0u8; 2420])),
     };
     assert_eq!(
-        call_check_auth(&h, [0x21u8; 32], old_sig, make_transfer_ctx(&h, 500_0000000)),
+        call_check_auth(&h, [0x21u8; 32], other_tier_sig, make_transfer_ctx(&h, 500_0000000)),
         Err(LifeboatError::PqTierMismatch)
     );
 
@@ -447,7 +464,19 @@ fn case6_webauthn_strict_l3_prefix_uv_rpid_and_clone_counter() {
         Err(LifeboatError::WebAuthnUserNotVerified)
     );
 
-    // 4. Stalled/regressed signCount (5 <= 5, 4 <= 5) -> #14 PasskeyCloneSuspected
+    // Missing user-present flag (UV set, UP clear) -> #10
+    let no_up = sign_webauthn_with_opts(&h.env, &h.sk, &p, "lifeboat.localhost", 0x04, 6, None);
+    assert_eq!(
+        call_check_auth(
+            &h,
+            p,
+            LifeboatSignatureV2 { passkey: PasskeyAuth::WebAuthn(no_up), pq: PqAuthV2::None },
+            make_transfer_ctx(&h, 1_0000000),
+        ),
+        Err(LifeboatError::WebAuthnUserNotPresent)
+    );
+
+    // 4. Stalled signCount (5 <= 5) -> #14 PasskeyCloneSuspected
     let stalled = sign_webauthn_with_opts(&h.env, &h.sk, &p, "lifeboat.localhost", 0x05, 5, None);
     assert_eq!(
         call_check_auth(

@@ -5,7 +5,14 @@ export interface ParsedVaultInput {
   sheetCode: string | null;
 }
 
-const UNDEPLOYED_PLACEHOLDER = "NEW_VAULT_SALT_BOUND";
+export function assertStellarAddress(value: string, role: string): void {
+  if (!StrKey.isValidEd25519PublicKey(value) && !StrKey.isValidContract(value)) {
+    throw new Error(`${role} must be a valid Stellar G... or C... address.`);
+  }
+}
+
+/** Stands in for the address in a QR code printed before the vault is deployed. */
+export const UNDEPLOYED_PLACEHOLDER = "NEW_VAULT_SALT_BOUND";
 
 export function parseVaultAddressInput(raw: string): ParsedVaultInput {
   const trimmed = raw.trim();

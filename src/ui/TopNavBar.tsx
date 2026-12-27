@@ -9,6 +9,7 @@ interface TopNavBarProps {
   vaultOptions: Array<{ id: string; label: string; badge?: string }>;
   activeVaultId: string;
   isMock: boolean;
+  vaultSelectDisabled: boolean;
   onSelectVault: (id: string) => void;
   onNavigate: (route: AppRoute) => void;
 }
@@ -19,6 +20,7 @@ export function TopNavBar({
   vaultOptions,
   activeVaultId,
   isMock,
+  vaultSelectDisabled,
   onSelectVault,
   onNavigate,
 }: TopNavBarProps) {
@@ -26,7 +28,7 @@ export function TopNavBar({
 
   return (
     <header
-      className="no-print border-b"
+      className={`no-print border-b ${isInspector ? "surface-inspector" : ""}`}
       style={{
         backgroundColor: isInspector ? "var(--engine-bg)" : "var(--paper)",
         borderColor: isInspector ? "var(--engine-rule)" : "var(--rule)",
@@ -55,8 +57,9 @@ export function TopNavBar({
               <select
                 aria-label="Active vault"
                 value={activeVaultId}
+                disabled={vaultSelectDisabled}
                 onChange={(e) => onSelectVault(e.target.value)}
-                className="max-w-[230px] appearance-none truncate py-1 pl-2.5 pr-7 text-[13px] font-medium"
+                className="max-w-[230px] appearance-none truncate py-1 pl-2.5 pr-7 text-[13px] font-medium disabled:cursor-wait disabled:opacity-60"
                 style={{
                   backgroundColor: "var(--paper-raised)",
                   border: "1px solid var(--rule-strong)",
@@ -87,7 +90,7 @@ export function TopNavBar({
 
         <nav className="flex flex-wrap items-center gap-3 sm:gap-5 text-[13px]">
           <span
-            className="hidden items-center gap-1.5 tnum sm:inline-flex"
+            className={`${isMock ? "inline-flex" : "hidden sm:inline-flex"} items-center gap-1.5 tnum`}
             style={{ color: isInspector ? "var(--engine-ink-2)" : "var(--ink-2)" }}
           >
             <span

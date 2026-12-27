@@ -39,6 +39,16 @@
     outline-offset: 2px;
   }
 
+  .surface-navy :focus-visible {
+    outline-color: var(--navy-ink);
+  }
+
+  /* The input inside draws no outline of its own, so the box around it shows focus. */
+  .field-shell:focus-within {
+    outline: 2px solid var(--navy);
+    outline-offset: 2px;
+  }
+
   ::-webkit-scrollbar {
     width: 10px;
     height: 10px;
@@ -96,7 +106,28 @@
   );
 }
 
+.sheet-dialog::backdrop {
+  background-color: rgba(13, 34, 54, 0.56);
+}
+
 @media print {
+  /* With a recovery sheet on the page, print that sheet and nothing around it. */
+  body:has(.print-only-sheet) *:not(:has(.print-only-sheet), .print-only-sheet, .print-only-sheet *) {
+    display: none !important;
+  }
+  body:has(.print-only-sheet) *:has(.print-only-sheet) {
+    background: #ffffff !important;
+    border: 0 !important;
+  }
+  .sheet-dialog {
+    position: static !important;
+    width: 100% !important;
+    max-width: none !important;
+    max-height: none !important;
+    overflow: visible !important;
+    border: 0 !important;
+    box-shadow: none !important;
+  }
   body {
     background: #ffffff !important;
     color: #13202f !important;

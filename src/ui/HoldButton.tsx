@@ -1,21 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 
+const HOLD_MS = 1500;
+
 interface HoldButtonProps {
   idleLabel: string;
-  holdingLabel?: string;
   disabled?: boolean;
-  durationMs?: number;
   onComplete: () => void;
-  variant?: "refused" | "navy";
 }
 
 export function HoldButton({
   idleLabel,
-  holdingLabel = "Keep holding...",
   disabled = false,
-  durationMs = 1500,
   onComplete,
-  variant = "refused",
 }: HoldButtonProps) {
   const [holding, setHolding] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -42,7 +38,7 @@ export function HoldButton({
 
     const step = (now: number) => {
       const elapsed = now - startRef.current;
-      const ratio = Math.min(1, elapsed / durationMs);
+      const ratio = Math.min(1, elapsed / HOLD_MS);
       setProgress(ratio);
       if (ratio >= 1) {
         if (!firedRef.current) {
@@ -57,10 +53,6 @@ export function HoldButton({
     rafRef.current = requestAnimationFrame(step);
   };
 
-  const borderCol = variant === "refused" ? "var(--refused)" : "var(--navy)";
-  const textCol = variant === "refused" ? "var(--refused)" : "var(--navy)";
-  const fillCol = variant === "refused" ? "rgba(161, 35, 27, 0.16)" : "rgba(13, 34, 54, 0.14)";
-
   return (
     <button
       type="button"
@@ -69,6 +61,11 @@ export function HoldButton({
       onPointerUp={stopHold}
       onPointerLeave={stopHold}
       onPointerCancel={stopHold}
+      onBlur={stopHold}
+      onClick={(e) => {
+        // Screen readers and voice control send a click with no pointer, which cannot be held.
+        if (e.detail === 0) onComplete();
+      }}
       onKeyDown={(e) => {
         if ((e.key === " " || e.key === "Enter") && !e.repeat) {
           e.preventDefault();
@@ -77,15 +74,16 @@ export function HoldButton({
       }}
       onKeyUp={(e) => {
         if (e.key === " " || e.key === "Enter") {
+          e.preventDefault();
           stopHold();
         }
       }}
       className="relative inline-flex select-none items-center justify-center overflow-hidden px-3 py-1.5 text-[13px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45"
       style={{
-        border: `1px solid ${borderCol}`,
+        border: "1px solid var(--refused)",
         borderRadius: "var(--r-control)",
         backgroundColor: "var(--paper-raised)",
-        color: textCol,
+        color: "var(--refused)",
       }}
     >
       <span
@@ -93,12 +91,12 @@ export function HoldButton({
         className="pointer-events-none absolute inset-y-0 left-0"
         style={{
           width: `${Math.round(progress * 100)}%`,
-          backgroundColor: fillCol,
+          backgroundColor: "rgba(161, 35, 27, 0.16)",
         }}
       />
       <span className="relative z-10 tnum">
         {holding
-          ? `${holdingLabel} (${Math.max(0.1, ((1 - progress) * durationMs) / 1000).toFixed(1)}s)`
+          ? `Keep holding... (${Math.max(0.1, ((1 - progress) * HOLD_MS) / 1000).toFixed(1)}s)`
           : idleLabel}
       </span>
     </button>

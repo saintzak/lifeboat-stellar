@@ -8,7 +8,6 @@ interface AddressChipProps {
   tail?: number;
   explorerUrl?: string;
   surface?: "paper" | "inspector";
-  full?: boolean;
 }
 
 export function AddressChip({
@@ -17,7 +16,6 @@ export function AddressChip({
   tail = 5,
   explorerUrl,
   surface = "paper",
-  full = false,
 }: AddressChipProps) {
   const [copied, setCopied] = useState(false);
 
@@ -64,30 +62,28 @@ export function AddressChip({
       }}
       title={value}
     >
-      <span className={full ? "break-all" : "truncate"}>
-        {full ? value : middleTruncate(value, head, tail)}
-      </span>
-      <button
-        type="button"
-        onClick={() => void handleCopy()}
-        aria-label={`Copy ${middleTruncate(value, 4, 4)}`}
-        className="inline-flex shrink-0 items-center transition hover:opacity-80"
-        style={{ color: mutedCol }}
-      >
-        {copied ? <Check size={12} weight="bold" /> : <Copy size={12} />}
-      </button>
-      {explorerUrl && (
-        <a
-          href={explorerUrl}
-          target="_blank"
-          rel="noreferrer"
-          aria-label="Open on Stellar Expert"
-          className="inline-flex shrink-0 items-center transition hover:opacity-80"
-          style={{ color: mutedCol }}
+      <span className="truncate">{middleTruncate(value, head, tail)}</span>
+      <span className="-mx-1.5 -my-1.5 inline-flex shrink-0" style={{ color: mutedCol }}>
+        <button
+          type="button"
+          onClick={() => void handleCopy()}
+          aria-label={`Copy ${middleTruncate(value, 4, 4)}`}
+          className="inline-flex h-[24px] w-[24px] items-center justify-center transition hover:opacity-80"
         >
-          <ArrowSquareOut size={12} />
-        </a>
-      )}
+          {copied ? <Check size={12} weight="bold" /> : <Copy size={12} />}
+        </button>
+        {explorerUrl && (
+          <a
+            href={explorerUrl}
+            target="_blank"
+            rel="noreferrer"
+            aria-label="Open on Stellar Expert"
+            className="inline-flex h-[24px] w-[24px] items-center justify-center transition hover:opacity-80"
+          >
+            <ArrowSquareOut size={12} />
+          </a>
+        )}
+      </span>
     </span>
   );
 }

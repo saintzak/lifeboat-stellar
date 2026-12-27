@@ -2,6 +2,8 @@ import { Address, scValToNative, xdr } from "@stellar/stellar-sdk";
 import type { PqTier, VaultStatusV2 } from "../../domain/types.ts";
 import { bytesToHex, hexToBytes, type WebAuthnAssertion } from "../crypto/webauthn.ts";
 
+export { xlmToStroops } from "../../domain/format.ts";
+
 type ScvBytesInput = Parameters<typeof xdr.ScVal.scvBytes>[0];
 
 function toBytes(val: Uint8Array): ScvBytesInput {
@@ -51,15 +53,6 @@ export function encodePasskeySignerV2(params: {
     rp_id_hash: encodeOptionalBytes32(params.rpIdHash32),
     sign_count: xdr.ScVal.scvU32(params.signCount ?? 0),
   });
-}
-
-/** Backwards-compatible alias forwarding to PasskeySignerV2 layout. */
-export function encodePasskeySigner(
-  pubkey65: Uint8Array,
-  credId: Uint8Array,
-  requireUv = true,
-): xdr.ScVal {
-  return encodePasskeySignerV2({ pubkey65, credId, requireUv });
 }
 
 export function encodePolicyConfigV2(params: {
@@ -224,38 +217,4 @@ export function decodeAccountStatusV2(scVal: xdr.ScVal): VaultStatusV2 {
     },
     sweepTokens: rawSweep.map((a) => String(a)),
   };
-}
-
-export function stroopsToXlm(stroops: bigint): string {
-  const neg = stroops < 0n ? "-" : "";
-  const abs = stroops < 0n ? -stroops : stroops;
-  const whole = abs / 10_000_000n;
-  const frac = (abs % 10_000_000n).toString().padStart(7, "0").replace(/0+$/, "");
-  return frac ? `${neg}${whole}.${frac}` : `${neg}${whole}`;
-}
-
-export function formatXlm(stroops: bigint, maxFrac = 2): string {
-  const whole = stroops / 10_000_000n;
-  const fracRaw = (stroops < 0n ? -stroops : stroops) % 10_000_000n;
-  const num = Number(whole) + Number(fracRaw) / 10_000_000;
-  return new Intl.NumberFormat("en-US", {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: maxFrac,
-  }).format(num);
-}
-
-export function formatByteSize(bytes: number): string {
-  if (bytes >= 10_240) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
-  }
-  return `${new Intl.NumberFormat("en-US").format(bytes)} B`;
-}
-
-export function xlmToStroops(xlm: string | number): bigint {
-  const s = String(xlm).trim();
-  if (!/^\d+(\.\d{1,7})?$/.test(s)) {
-    throw new Error(`Invalid XLM amount: "${s}"`);
-  }
-  const [w, f = ""] = s.split(".");
-  return BigInt(w) * 10_000_000n + BigInt(f.padEnd(7, "0"));
 }

@@ -71,6 +71,8 @@ export interface VaultSnapshot {
   label: string;
   isDemo: boolean;
   latestLedger: number;
+  /** Correction for a wrong device clock, in seconds. Zero when the clock agrees with the ledger. */
+  clockOffsetSec: number;
   status: VaultStatusV2;
   balanceStroops: bigint;
   extraBalances: TokenBalanceView[];
@@ -98,6 +100,8 @@ export interface VaultLogEntry {
   id: string;
   timestamp: string;
   timestampSec: number;
+  /** True when timestampSec only orders the entry and the ledger time was not recorded. */
+  timeUnknown?: boolean;
   actionKind: LogActionKind;
   description: string;
   recipient?: string;
@@ -163,6 +167,8 @@ export interface ProofManifestV2 {
     recovery: { address: string; lifeboatAddress: string; pqTier: PqTier };
   };
   recipientPublicKey: string;
+  /** Where the benchmark figures were measured. They are not Testnet transaction costs. */
+  benchmarkSource: string;
   benchmarks: Array<{
     path: string;
     tier: string;

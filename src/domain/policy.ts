@@ -1,6 +1,6 @@
 import policyMatrixData from "../../policy-matrix.json" with { type: "json" };
 import { computeNextRefill, computeRollingAllowanceView } from "./allowance.ts";
-import { formatXlmAmount } from "./format.ts";
+import { formatXlmAmount, limitWording } from "./format.ts";
 import type { PolicyDecision, VaultStatusV2 } from "./types.ts";
 
 export interface PolicyMatrixRow {
@@ -20,7 +20,6 @@ export interface PolicyErrorEntry {
   summary: string;
 }
 
-export const POLICY_MATRIX_VERSION = policyMatrixData.version;
 export const POLICY_ERRORS = policyMatrixData.errors as PolicyErrorEntry[];
 export const POLICY_MATRIX_ROWS = policyMatrixData.rows as PolicyMatrixRow[];
 
@@ -48,6 +47,7 @@ export function evaluateSendDecision(
 ): PolicyDecision {
   const view = computeRollingAllowanceView(status, nowSec);
   const amountText = formatXlmAmount(intent.amountStroops);
+  const limit = limitWording(status.policy.windowSecs);
 
   if (intent.action === "approve") {
     return {
@@ -83,7 +83,7 @@ export function evaluateSendDecision(
       blockedByFreeze: false,
       overflowStroops: 0n,
       headline: `Send ${amountText} to ${intent.recipientLabel}`,
-      reason: `Fits inside your daily passkey limit (${formatXlmAmount(afterRemaining)} left after send).`,
+      reason: `Fits inside your ${limit.name} (${formatXlmAmount(afterRemaining)} left after send).`,
       refillHint: null,
     };
   }
@@ -101,7 +101,16 @@ export function evaluateSendDecision(
     blockedByFreeze: false,
     overflowStroops,
     headline: `Send ${amountText} to ${intent.recipientLabel}`,
-    reason: `${amountText} is above your daily passkey limit (${formatXlmAmount(view.remainingStroops)} left today). Both keys sign; your daily passkey limit stays at ${formatXlmAmount(view.remainingStroops)}.`,
+    reason: `${amountText} is above your ${limit.name} (${formatXlmAmount(view.remainingStroops)} ${limit.left}). Both keys sign, and your passkey limit is not used up.`,
     refillHint,
   };
+}
+
+/** The sheet to sign with, or undefined when this send must not involve the offline key at all. */
+export function sheetForSend<T>(
+  keysNeeded: PolicyDecision["keysNeeded"],
+  forcePasskeyOnly: boolean,
+  sheet: T | null,
+): T | undefined {
+  return keysNeeded === "both" && !forcePasskeyOnly ? (sheet ?? undefined) : undefined;
 }

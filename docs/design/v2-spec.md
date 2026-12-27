@@ -1,6 +1,6 @@
 # Lifeboat v2 Specification: Protocol & Interface Contract
 
-> Frozen on Day 0 prior to Frontend v2 and Backend v2 implementation so UI screens, TypeScript domain tests, Rust matrix tests, and Soroban contracts share one exact source of truth.
+> Shared reference for the UI, the TypeScript domain tests, the Rust matrix tests and the Soroban contracts. It is kept in step with the deployed v2 contracts.
 
 ## 1. Core Principle
 
@@ -30,44 +30,40 @@ AccountStatusV2 {
     sign_count: u32,
     require_uv: bool,
   },
-  offline_key: {
-    tier: u32,                                // 44 | 65 | 87
-    pubkey_sha256: BytesN<32>,
-  },
+  pq_tier: u32,                               // 44 | 65 | 87
+  pq_pubkey_sha256: BytesN<32>,
   policy: {
     spend_token: Address,
     daily_limit: i128,
     window_secs: u64,
-    bucket_secs: u64,
     recovery_delay_secs: u64,
     lifeboat_delay_secs: u64,
   },
-  allowance: {
-    head_bucket: u64,
-    buckets: Vec<i128>,                       // length 25
-    spent_rolling: i128,
-    remaining_allowance: i128,
-  },
+  bucket_secs: u64,                           // window_secs / 24
+  head_bucket: u64,
+  buckets: Vec<i128>,                         // length 25
+  spent_rolling: i128,
+  remaining_allowance: i128,
   frozen: bool,
-  recovery: RecoveryState,                    // None | Pending { new_passkey, initiated_at, eta_timestamp, offline_key_sha256 }
-  lifeboat: {
-    address: Address,
-    pending: PendingLifeboat,                 // None | Pending { new_lifeboat, eta_timestamp }
-  },
+  recovery: RecoveryStateV2,                  // None | Pending { new_passkey, initiated_at, eta_timestamp, offline_key_sha256 }
+  lifeboat_address: Address,
+  pending_lifeboat: LifeboatPendingState,     // None | Pending { new_lifeboat, initiated_at, eta_timestamp }
   sweep_tokens: Vec<Address>,                 // <= 8 tokens
 }
 ```
 
-## 4. Invariants (Verified by Named Rust & TypeScript Suites)
+## 4. Invariants
 
-- **I1 (True Rolling Limit):** Passkey-only outflow in any continuous `window_secs` interval is strictly `<= daily_limit` using 25 sliding buckets (`bucket_secs = window_secs / 24`).
+The Rust suites (`matrix_tests`, `scenario_tests`, `factory_tests`) exercise the authorization, allowance, recovery, evacuation and deployment rules. They do not prove every invariant for every input, and I10 describes a missing feature.
+
+- **I1 (True Rolling Limit):** Passkey-only outflow in any continuous `window_secs` interval is `<= daily_limit` using 25 sliding buckets (`bucket_secs = window_secs / 24`). Changing `window_secs` through `update_policy` (`P + Q`) starts an empty spend history.
 - **I2 (Two-Key Movement):** No single key can authorize funds to any destination other than `lifeboat.address` except Tier-1 allowance transfers when unfrozen.
 - **I3 (Recovery Isolation):** Offline key alone moves funds to other keys only via `initiate_recovery` + full `recovery_delay_secs` + `finalize_recovery`, vetoable at any moment by the active passkey.
 - **I4 (Anti-Stale Recovery):** Any pending recovery is cleared by `veto_recovery`, `rotate_passkey`, or `rotate_offline_key`, and `finalize_recovery` checks `pending.offline_key_sha256 == current_offline_key_sha256`.
 - **I5 (Monotonic Single-Key Freeze):** Either `P` or `Q` can set `frozen = true`; only `P + Q` (`unfreeze`) clears `frozen` (even `finalize_recovery` leaves `frozen` intact so the recovered owner unfreezes deliberately with both keys).
-- **I6 (Evacuation Liveness):** `evacuate()` works regardless of `frozen`, `PendingRecovery`, or pending `LifeboatProposal`; each token balance is swept independently using `try_invoke_contract` so a malfunctioning secondary token never blocks primary XLM sweep.
+- **I6 (Evacuation Liveness):** `evacuate()` works regardless of `frozen`, `PendingRecovery`, or pending `LifeboatProposal`; each token balance is swept independently using `try_invoke_contract` so a token call that fails does not block the XLM sweep. A token that uses up the transaction's resource limits can still fail the whole call, so register only trusted tokens.
 - **I7 (Lifeboat Change Protection):** Changing `lifeboat.address` requires `P + Q` + `lifeboat_delay_secs`, and either `P` or `Q` can cancel via `cancel_lifeboat_change()`.
-- **I8 (Front-Run Safe Deployment):** `lifeboat-factory` derives `effective_salt = sha256(user_salt || xdr(passkey) || xdr(pq_key) || xdr(config) || xdr(lifeboat))` and exposes `predict_address()`.
-- **I9 (Immutable Testnet Floors):** Policy minimums (`min_window_secs`, `min_recovery_delay_secs`, `min_lifeboat_delay_secs`) are locked at factory construction; vaults have no upgrade entrypoint.
-- **I10 (Audit Events):** All state transitions emit structured Soroban `#[contractevent]` logs.
+- **I8 (Front-Run Safe Deployment):** `lifeboat-factory` derives `effective_salt = sha256(xdr(BoundSaltInput { domain: "lifeboat:factory:v2", user_salt, passkey, pq_key, policy, lifeboat_address }))` and exposes `predict_address()`.
+- **I9 (Immutable Testnet Floors):** Policy minimums (`min_window_secs`, `min_recovery_delay_secs`, `min_lifeboat_delay_secs`) are compile-time constants in `lifeboat-types` (`validate_policy_config`), checked when a vault is created and on every `update_policy`; vaults have no upgrade entrypoint.
+- **I10 (Audit Trail):** The contracts do not emit events yet. State changes are auditable through transaction history and the public `get_status()` view; structured `#[contractevent]` logs are future work.
 - **I11 (Bounded CPU/Memory):** Every valid single-key and dual-key path completes within Soroban Protocol 30 per-transaction instruction/memory ceilings.

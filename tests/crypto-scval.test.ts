@@ -1,11 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { p256 } from "@noble/curves/nist.js";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { scValToNative, xdr } from "@stellar/stellar-sdk";
+import { Address, scValToNative, xdr } from "@stellar/stellar-sdk";
 import {
-  buildRecoveryKitJson,
   generatePqKeypair,
-  parseRecoveryKitJson,
   signWithPqKey,
   verifyPqSignature,
 } from "../src/lib/crypto/pq.ts";
@@ -28,12 +26,10 @@ import {
   encodePasskeySignerV2,
   encodePolicyConfigV2,
   encodePqPublicKey,
-  formatByteSize,
-  formatXlm,
   scvStruct,
-  stroopsToXlm,
   xlmToStroops,
 } from "../src/lib/soroban/scval.ts";
+import { formatByteSize, formatXlm } from "../src/domain/format.ts";
 import { POLICY_ERRORS } from "../src/domain/policy.ts";
 
 describe("Lifeboat post-quantum & WebAuthn crypto primitives", () => {
@@ -51,11 +47,6 @@ describe("Lifeboat post-quantum & WebAuthn crypto primitives", () => {
     const tampered = new Uint8Array(sig);
     tampered[0] ^= 0x01;
     expect(verifyPqSignature(tampered, payload, kp.publicKey, 65)).toBe(false);
-
-    const kitJson = buildRecoveryKitJson("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM", kp);
-    const parsed = parseRecoveryKitJson(kitJson);
-    expect(parsed.tier).toBe(65);
-    expect(parsed.publicKeyHex).toBe(kp.publicKeyHex);
 
     const kp87 = generatePqKeypair(87, seed);
     expect(kp87.publicKey.length).toBe(2592);
@@ -163,7 +154,6 @@ describe("Lifeboat post-quantum & WebAuthn crypto primitives", () => {
     const kp87 = generatePqKeypair(87, new Uint8Array(32).fill(7));
     expect(scValToNative(encodePqPublicKey(87, kp87.publicKey))[0]).toBe("Dsa87");
     expect(POLICY_ERRORS).toHaveLength(25);
-    expect(typeof decodeAccountStatusV2).toBe("function");
 
     const kp = generatePqKeypair(65, new Uint8Array(32).fill(3));
     const pqSc = encodePqPublicKey(65, kp.publicKey);
@@ -179,11 +169,116 @@ describe("Lifeboat post-quantum & WebAuthn crypto primitives", () => {
     expect(sigDecoded.pq[0]).toBe("Dsa65");
 
     expect(xlmToStroops("45.5")).toBe(455_000_000n);
-    expect(stroopsToXlm(455_000_000n)).toBe("45.5");
-    expect(formatXlm(24_550_000_000n)).toBe("2,455");
-    expect(formatByteSize(1393)).toBe("1,393 B");
     expect(formatByteSize(19017)).toBe("18.6 KB");
     expect(scValToNative(encodeI128(1_000_000_000n))).toBe(1_000_000_000n);
+  });
+
+  it("reads the same amount in every place and refuses commas", () => {
+    expect(xlmToStroops(100)).toBe(1_000_000_000n);
+    expect(xlmToStroops(" 1.0000001 ")).toBe(10_000_001n);
+    for (const typed of ["1,5", "1,500", "1,500.00"]) {
+      expect(() => xlmToStroops(typed)).toThrow(/Use a dot for decimals/);
+    }
+    for (const typed of ["", ".5", "5.", "1e3", "-1", "+1", "0.12345678", "Infinity"]) {
+      expect(() => xlmToStroops(typed)).toThrow(/up to 7 decimals/);
+    }
+  });
+
+  it("never hides a small remainder when showing an amount", () => {
+    expect([10_000n, 1_000_090_000n, 350_000_000n, 24_550_000_000n, 1n, 0n].map(formatXlm)).toEqual([
+      "0.001",
+      "100.009",
+      "35.00",
+      "2,455.00",
+      "0.0000001",
+      "0.00",
+    ]);
+  });
+
+  it("decodes a complete get_status() value", () => {
+    const passkey = createVirtualPasskey("Status", new Uint8Array(32).fill(6));
+    const replacement = createVirtualPasskey("Next", new Uint8Array(32).fill(8));
+    const signer = (id: typeof passkey, rpIdHash32?: Uint8Array) =>
+      encodePasskeySignerV2({
+        pubkey65: hexToBytes(id.pubkeyHex),
+        credId: hexToBytes(id.credIdHex),
+        rpIdHash32,
+        signCount: 4,
+      });
+    const bytes = (fill: number) =>
+      xdr.ScVal.scvBytes(new Uint8Array(32).fill(fill) as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0]);
+    const u64 = (n: number) => xdr.ScVal.scvU64(xdr.Uint64.fromString(String(n)));
+    const token = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+    const tokenVal = Address.fromString(token).toScVal();
+    const pending = (fields: Record<string, xdr.ScVal>) =>
+      xdr.ScVal.scvVec([xdr.ScVal.scvSymbol("Pending"), scvStruct(fields)]);
+
+    const status = decodeAccountStatusV2(
+      scvStruct({
+        version: xdr.ScVal.scvU32(2),
+        passkey: signer(passkey, new Uint8Array(32).fill(0xab)),
+        pq_tier: xdr.ScVal.scvU32(87),
+        pq_pubkey_sha256: bytes(0xcd),
+        policy: encodePolicyConfigV2({
+          spendToken: token,
+          dailyLimitStroops: 1_000_000_000n,
+          windowSecs: 240,
+          recoveryDelaySecs: 60,
+          lifeboatDelaySecs: 90,
+        }),
+        bucket_secs: u64(10),
+        head_bucket: u64(42),
+        buckets: xdr.ScVal.scvVec([encodeI128(5n), encodeI128(0n)]),
+        spent_rolling: encodeI128(5n),
+        remaining_allowance: encodeI128(999_999_995n),
+        frozen: xdr.ScVal.scvBool(true),
+        recovery: pending({
+          new_passkey: signer(replacement),
+          initiated_at: u64(100),
+          eta_timestamp: u64(160),
+          offline_key_sha256: bytes(0xcd),
+        }),
+        lifeboat_address: tokenVal,
+        pending_lifeboat: pending({ new_lifeboat: tokenVal, eta_timestamp: u64(200) }),
+        sweep_tokens: xdr.ScVal.scvVec([tokenVal]),
+      }),
+    );
+
+    expect(status).toEqual({
+      version: 2,
+      passkey: {
+        pubkeyHex: passkey.pubkeyHex,
+        credIdHex: passkey.credIdHex,
+        rpIdHashHex: "ab".repeat(32),
+        signCount: 4,
+        requireUv: true,
+      },
+      offlineKey: { tier: 87, pubkeySha256Hex: "cd".repeat(32) },
+      policy: {
+        spendToken: token,
+        dailyLimitStroops: 1_000_000_000n,
+        windowSecs: 240,
+        bucketSecs: 10,
+        recoveryDelaySecs: 60,
+        lifeboatDelaySecs: 90,
+      },
+      allowance: {
+        headBucket: 42,
+        buckets: [5n, 0n],
+        spentRollingStroops: 5n,
+        remainingAllowanceStroops: 999_999_995n,
+      },
+      frozen: true,
+      recovery: {
+        newPasskeyPubkeyHex: replacement.pubkeyHex,
+        newPasskeyCredIdHex: replacement.credIdHex,
+        initiatedAt: 100,
+        etaTimestamp: 160,
+        offlineKeySha256Hex: "cd".repeat(32),
+      },
+      lifeboat: { address: token, pending: { newLifeboat: token, etaTimestamp: 200 } },
+      sweepTokens: [token],
+    });
   });
 
   it("extracts Soroban contract error code from diagnostic event payload when outer error is Error(Auth, InvalidAction)", () => {
@@ -200,7 +295,7 @@ describe("Lifeboat post-quantum & WebAuthn crypto primitives", () => {
       },
     ];
     expect(extractContractErrorCode(eventLike)).toBe(7);
-    const err = new SorobanPolicyError("HostError: Error(Auth, InvalidAction)", eventLike, true);
+    const err = new SorobanPolicyError("HostError: Error(Auth, InvalidAction)", eventLike, "lifeboat");
     expect(err.code).toBe(7);
     expect(err.errorName).toBe("QuantumCoSignRequired");
   });

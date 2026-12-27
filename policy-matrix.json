@@ -3,7 +3,7 @@
   "authContext": "lifeboat:auth:v2",
   "errors": [
     { "code": 1, "name": "InvalidConfig", "summary": "Policy parameter violates minimum safety or bucket-divisibility bounds." },
-    { "code": 2, "name": "InvalidPasskeyFormat", "summary": "Passkey public key must be 65-byte uncompressed SEC-1 (0x04...)." },
+    { "code": 2, "name": "InvalidPasskeyFormat", "summary": "Passkey public key must start with 0x04 (uncompressed SEC-1) and its credential ID must be 1 to 256 bytes." },
     { "code": 3, "name": "EmptyAuthContexts", "summary": "Soroban __check_auth received an empty context list." },
     { "code": 4, "name": "BatchedSelfCallForbidden", "summary": "Self-administration calls must run alone without batched contexts." },
     { "code": 5, "name": "ForbiddenSelfCall", "summary": "Unrecognized or unpermitted self-invocation method." },
@@ -25,7 +25,7 @@
     { "code": 21, "name": "InvalidLifeboatAddress", "summary": "Lifeboat address cannot point to the vault itself." },
     { "code": 22, "name": "NoPendingLifeboat", "summary": "No pending lifeboat address change exists." },
     { "code": 23, "name": "LifeboatTimelockActive", "summary": "Lifeboat address change delay has not expired yet." },
-    { "code": 24, "name": "TooManySweepTokens", "summary": "Sweep list exceeds maximum of 8 unique token contracts." },
+    { "code": 24, "name": "TooManySweepTokens", "summary": "Sweep list has more than 8 entries. Duplicates count toward the limit." },
     { "code": 25, "name": "MathOverflow", "summary": "Checked integer overflow in spend or allowance accounting." }
   ],
   "rows": [
@@ -187,7 +187,7 @@
       "passkey_only": "QuantumCoSignRequired",
       "offline_only": "MissingPasskeySig",
       "both_keys": "OK",
-      "notes": "Requires both keys (max 8 unique tokens)."
+      "notes": "Requires both keys (max 8 entries, duplicates included)."
     },
     {
       "id": "propose_lifeboat",

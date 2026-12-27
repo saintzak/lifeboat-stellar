@@ -11,7 +11,6 @@
   --ink-3: #5B6168;
 
   --navy: #0D2236;
-  --navy-2: #16324D;
   --navy-ink: #FBF9F3;
 
   /* Strict International Orange Seal Token (ONLY offline ML-DSA key authority) */
@@ -42,7 +41,6 @@
 
   /* Radii & Motion */
   --r-control: 2px;
-  --r-section: 0px;
   --r-sheet: 6px;
   --ease-bulkhead: cubic-bezier(0.22, 1, 0.36, 1);
 }

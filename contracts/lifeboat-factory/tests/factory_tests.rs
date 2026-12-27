@@ -48,6 +48,7 @@ fn bound_salt_prevents_squatting_and_predict_matches_deploy() {
     let pk_a = sample_passkey(&env, 0xAA);
     let pk_b = sample_passkey(&env, 0xBB);
     let pq_65 = PqPublicKeyV2::Dsa65(BytesN::from_array(&env, &[0x55u8; 1952]));
+    let pq_65_other = PqPublicKeyV2::Dsa65(BytesN::from_array(&env, &[0x56u8; 1952]));
     let policy_a = sample_policy(&spend_token);
     let mut policy_higher = policy_a.clone();
     policy_higher.daily_limit = 200_0000000;
@@ -58,6 +59,7 @@ fn bound_salt_prevents_squatting_and_predict_matches_deploy() {
 
     // Changing any bound identity, policy, or lifeboat destination changes the predicted address.
     assert_ne!(addr_1, client.predict_address(&salt, &pk_b, &pq_65, &policy_a, &lifeboat_a));
+    assert_ne!(addr_1, client.predict_address(&salt, &pk_a, &pq_65_other, &policy_a, &lifeboat_a));
     assert_ne!(addr_1, client.predict_address(&salt, &pk_a, &pq_65, &policy_higher, &lifeboat_a));
     assert_ne!(addr_1, client.predict_address(&salt, &pk_a, &pq_65, &policy_a, &lifeboat_b));
 

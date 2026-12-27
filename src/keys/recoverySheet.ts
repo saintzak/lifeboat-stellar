@@ -57,17 +57,21 @@ function encodeCrockford35Bytes(payload35: Uint8Array): string {
   return groups.join("-");
 }
 
-function decodeCrockford56Chars(rawInput: string): Uint8Array {
-  let clean = rawInput.trim();
-  if (clean.startsWith("lifeboat://recover?")) {
-    const url = new URL(clean);
-    clean = url.searchParams.get("k") ?? clean;
-  }
-  clean = clean
+/** Reads handwritten look-alikes the way the code was printed: O as 0, I and L as 1. */
+export function normalizeSheetSymbols(raw: string): string {
+  return raw
     .toUpperCase()
     .replace(/[\s-]+/g, "")
     .replace(/[IL]/g, "1")
     .replace(/O/g, "0");
+}
+
+function decodeCrockford56Chars(rawInput: string): Uint8Array {
+  let code = rawInput.trim();
+  if (/^lifeboat:\/\//i.test(code)) {
+    code = new URL(code).searchParams.get("k") ?? "";
+  }
+  const clean = normalizeSheetSymbols(code);
 
   if (clean.length !== 56) {
     throw new Error(
@@ -158,16 +162,35 @@ export function generateRecoverySheetKey(tier: PqTier = 65): DerivedPqKeypair {
   return derivePqFromSeed(seed32, tier);
 }
 
+interface RecoveryJson {
+  tier?: number;
+  publicKeyHex?: string;
+  secretKeyHex?: string;
+  seed32Hex?: string;
+}
+
+function parseRecoveryJson(text: string): RecoveryJson {
+  try {
+    return JSON.parse(text) as RecoveryJson;
+  } catch {
+    throw new Error("This recovery file is incomplete. Paste all of it, or enter the 8-group sheet code.");
+  }
+}
+
+/** Returns the sheet code only when it belongs to the vault with this offline key, otherwise "". */
+export function sheetCodeForVault(sheetCode: string | null | undefined, pubkeySha256Hex: string): string {
+  if (!sheetCode) return "";
+  try {
+    return parseOfflineRecoveryInput(sheetCode).sha256Hex === pubkeySha256Hex ? sheetCode : "";
+  } catch {
+    return "";
+  }
+}
+
 export function parseOfflineRecoveryInput(raw: string): DerivedPqKeypair {
   const trimmed = raw.trim();
   if (trimmed.startsWith("{")) {
-    const parsed = JSON.parse(trimmed) as {
-      tier?: number;
-      publicKeyHex?: string;
-      secretKeyHex?: string;
-      sha256Hex?: string;
-      seed32Hex?: string;
-    };
+    const parsed = parseRecoveryJson(trimmed);
     const tier: PqTier | null =
       parsed.tier === 44 ? 44 : parsed.tier === 65 ? 65 : parsed.tier === 87 ? 87 : null;
     if (!tier) {

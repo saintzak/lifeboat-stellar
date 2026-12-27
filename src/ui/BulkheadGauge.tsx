@@ -1,11 +1,11 @@
 import { computeBulkheadSplit } from "../domain/allowance.ts";
-import { formatXlmAmount } from "../domain/format.ts";
+import { formatXlmAmount, limitWording } from "../domain/format.ts";
 import { SealDisc } from "./Marks.tsx";
 
 interface BulkheadGaugeProps {
   totalBalanceStroops: bigint;
   dailyLimitStroops: bigint;
-  spentRollingStroops: bigint;
+  windowSecs: number;
   remainingStroops: bigint;
   previewSendStroops: bigint;
   isApproveIntent: boolean;
@@ -15,11 +15,13 @@ interface BulkheadGaugeProps {
 export function BulkheadGauge({
   totalBalanceStroops,
   dailyLimitStroops,
+  windowSecs,
   remainingStroops,
   previewSendStroops,
   isApproveIntent,
   frozen,
 }: BulkheadGaugeProps) {
+  const limitName = limitWording(windowSecs).name;
   const split = computeBulkheadSplit({
     totalBalanceStroops,
     dailyLimitStroops,
@@ -37,12 +39,19 @@ export function BulkheadGauge({
   return (
     <div className="space-y-2.5">
       {/* Clean instrument bar with no crowded text inside */}
-      <div className="relative flex h-9 w-full items-stretch border border-[var(--rule-strong)] bg-[var(--paper-raised)]">
+      <div
+        role="img"
+        aria-label={
+          frozen
+            ? "Passkey spending is frozen. The whole balance needs both keys."
+            : `${formatXlmAmount(remainingStroops)} of the ${formatXlmAmount(dailyLimitStroops)} ${limitName} is left. ${formatXlmAmount(split.sealedStroops)} needs both keys.`
+        }
+        className="relative flex h-9 w-full items-stretch border border-[var(--rule-strong)] bg-[var(--paper-raised)]"
+      >
         {/* Daily Passkey Compartment (28% fixed schematic width): Navy fill = remaining you can still send */}
         <div
           className="relative w-[28%] shrink-0 overflow-hidden"
           style={{ backgroundColor: "var(--paper-sunk)" }}
-          aria-label="Passkey-only remaining allowance compartment"
         >
           <div
             className="absolute inset-y-0 left-0 transition-all duration-300"
@@ -83,7 +92,6 @@ export function BulkheadGauge({
         <div
           className="relative flex-1 overflow-hidden"
           style={{ backgroundColor: "var(--paper-raised)" }}
-          aria-label="Both-keys sealed reserve compartment"
         >
           {split.sealedPreviewPct > 0 && (
             <div
@@ -102,13 +110,18 @@ export function BulkheadGauge({
       <div className="grid grid-cols-1 gap-3 text-[13px] sm:grid-cols-[28%_1fr] sm:gap-0">
         <div className="border-b border-[var(--rule)] pb-2 sm:border-b-0 sm:border-r sm:pb-0 sm:pr-4">
           <div className="font-medium text-[var(--ink)]">
-            {frozen ? "Passkey spending frozen" : "Daily passkey limit"}
+            {frozen ? "Passkey spending frozen" : limitName.charAt(0).toUpperCase() + limitName.slice(1)}
           </div>
           <div className="mt-0.5 text-[12px] text-[var(--ink-2)] tnum">
             {frozen
               ? "0.00 XLM left"
-              : `${formatXlmAmount(split.passkeySpendableStroops)} of ${formatXlmAmount(dailyLimitStroops)} left`}
+              : `${formatXlmAmount(remainingStroops)} of ${formatXlmAmount(dailyLimitStroops)} left`}
           </div>
+          {!frozen && totalBalanceStroops < remainingStroops && (
+            <div className="mt-0.5 text-[12px] text-[var(--ink-2)] tnum">
+              Vault holds {formatXlmAmount(totalBalanceStroops)}
+            </div>
+          )}
         </div>
 
         <div className="sm:pl-4">

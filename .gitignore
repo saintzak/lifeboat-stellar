@@ -19,5 +19,6 @@ scratch/
 *.m4a
 *.mp4
 .vercel/
-
-.vercel
+plans/
+.nimbalyst/
+docs/hackathon/

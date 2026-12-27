@@ -42,6 +42,7 @@
     }
   },
   "recipientPublicKey": "GDPW3K5JDMZP3LVW33ROTERMS2Q6DBXZILPO3FWZXXLPJ4ASDWPPNDIA",
+  "benchmarkSource": "cargo test --workspace, contracts registered natively, so WASM execution is not included",
   "benchmarks": [
     {
       "path": "Passkey only (transfer within daily limit)",
@@ -117,12 +118,12 @@
       "step": 4,
       "vaultGroup": "main",
       "vaultAddress": "CCSYCU3KXCB3CFWXJQPH65XJKWRV464A2MAVGXPPX6SNUQRXYOEKSVUG",
-      "label": "Fund Main Vault (3,000 XLM + 420 EURC)",
+      "label": "Fund Main Vault (3,000 XLM)",
       "category": "ON_CHAIN_TX",
       "txHash": "b883c61c195e47f9b612a1677e5662c47398cdc5d0e364a429f9612c7fccdf44",
       "ledger": 6282307,
       "explorerUrl": "https://stellar.expert/explorer/testnet/tx/b883c61c195e47f9b612a1677e5662c47398cdc5d0e364a429f9612c7fccdf44",
-      "summary": "Native XLM SAC + EURC SAC balances credited to Main vault contract"
+      "summary": "Native XLM transfer credited 3,000 XLM to the Main vault. The 420 EURC mint is a separate transaction that is not listed here."
     },
     {
       "step": 5,
@@ -244,12 +245,12 @@
       "step": 15,
       "vaultGroup": "evacuation",
       "vaultAddress": "CADOKUMLBIFKA44S2IDF5Y42NAHBPPC7233IETKTN7LVSJPQLYUNPUM3",
-      "label": "Deploy & Fund Evacuation Vault (300 XLM + 150 EURC, ML-DSA-44)",
+      "label": "Deploy Evacuation Vault (ML-DSA-44)",
       "category": "ON_CHAIN_TX",
       "txHash": "2028abc359dd4939909acfe3922259f7e0a649feda79ebd13752e91a4b6d0c14",
       "ledger": 6282331,
       "explorerUrl": "https://stellar.expert/explorer/testnet/tx/2028abc359dd4939909acfe3922259f7e0a649feda79ebd13752e91a4b6d0c14",
-      "summary": "Deployed multi-asset vault pre-committed to cold Lifeboat destination"
+      "summary": "Deployed the vault with its Lifeboat address and EURC sweep token set. Funding it with 300 XLM and 150 EURC took separate transactions that are not listed here."
     },
     {
       "step": 16,
@@ -266,12 +267,12 @@
       "step": 17,
       "vaultGroup": "recovery",
       "vaultAddress": "CCAV6UKCPE7FUM54B7XQYWPFDVU34FJUW7GBQWKZBETZVGB72FVWK4TW",
-      "label": "Lost Phone Recovery Started (ML-DSA-87 Freeze + 60s Timelock)",
+      "label": "Lost Phone Recovery Started (ML-DSA-87, 60s Timelock)",
       "category": "ON_CHAIN_TX",
       "txHash": "84d9156ec181220c53dd4d4980012bea5beacb2f45478115af45c0e51c4547c3",
       "ledger": 6282343,
       "explorerUrl": "https://stellar.expert/explorer/testnet/tx/84d9156ec181220c53dd4d4980012bea5beacb2f45478115af45c0e51c4547c3",
-      "summary": "Spent 65/100 XLM, froze vault, queued replacement passkey under ML-DSA-87"
+      "summary": "Offline ML-DSA-87 key queued a replacement passkey. The earlier 65 XLM spend and the freeze are separate transactions that are not listed here."
     },
     {
       "step": 18,

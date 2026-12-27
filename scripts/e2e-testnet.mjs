@@ -47,6 +47,7 @@ import {
 
 const ROOT = resolve(import.meta.dirname, "..");
 const MANIFEST_PATH = resolve(ROOT, "src", "deployments", "testnet.json");
+const PROOFS_PATH = resolve(ROOT, "src", "deployments", "testnet-proofs.json");
 
 // Hardcoded public mock preview SHA-256 must NEVER be deployed on Testnet or Mainnet.
 const FORBIDDEN_PREVIEW_SEED = new Uint8Array(32).fill(0x2a);
@@ -57,6 +58,24 @@ function loadManifest() {
     throw new Error("Missing src/deployments/testnet.json. Run deploy-testnet.mjs first.");
   }
   return JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
+}
+
+// Benchmarks come from `cargo test --workspace`. This script does not measure them, so it keeps the recorded ones.
+function loadNativeBenchmarks() {
+  const { benchmarkSource, benchmarks } = JSON.parse(readFileSync(PROOFS_PATH, "utf8"));
+  if (!benchmarkSource || !Array.isArray(benchmarks) || benchmarks.length === 0) {
+    throw new Error("Missing native benchmarks in src/deployments/testnet-proofs.json.");
+  }
+  return { benchmarkSource, benchmarks };
+}
+
+// A refusal only counts as proof when the ledger itself reports the expected contract error.
+function assertObservedErrorCode(diagnosticEventsXdr, expectedErrorCode, txHash) {
+  const observed = extractContractErrorCode(diagnosticEventsXdr);
+  if (observed !== expectedErrorCode) {
+    throw new Error(`Expected contract error #${expectedErrorCode} in ${txHash}, observed ${observed ?? "none"}`);
+  }
+  return observed;
 }
 
 function sha256Seed(tag) {
@@ -237,7 +256,6 @@ async function submitExpectedAuthFailureOnChain({
   validAuthConfigForResources,
   expectedErrorCode,
 }) {
-  let simCode = null;
   try {
     await invokeWithLifeboatAuth({
       server,
@@ -253,7 +271,6 @@ async function submitExpectedAuthFailureOnChain({
     if (!(err instanceof SorobanPolicyError) || err.code !== expectedErrorCode) {
       throw err;
     }
-    simCode = err.code;
   }
 
   const { sorobanData, rawAuth } = await simulateAuthResources(
@@ -321,12 +338,11 @@ async function submitExpectedAuthFailureOnChain({
   for (let i = 0; i < 35; i++) {
     const res = await rpcCall(() => server.getTransaction(sent.hash));
     if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
-      const diagCode = extractContractErrorCode(res.diagnosticEventsXdr);
       return {
         txHash: sent.hash,
         ledger: res.ledger,
         explorerUrl: `https://stellar.expert/explorer/testnet/tx/${sent.hash}`,
-        errorCode: diagCode ?? simCode,
+        errorCode: assertObservedErrorCode(res.diagnosticEventsXdr, expectedErrorCode, sent.hash),
       };
     }
     if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) {
@@ -397,12 +413,11 @@ async function submitExpectedDirectFailureOnChain({
   for (let i = 0; i < 35; i++) {
     const res = await rpcCall(() => server.getTransaction(sent.hash));
     if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
-      const diagCode = extractContractErrorCode(res.diagnosticEventsXdr);
       return {
         txHash: sent.hash,
         ledger: res.ledger,
         explorerUrl: `https://stellar.expert/explorer/testnet/tx/${sent.hash}`,
-        errorCode: diagCode ?? expectedErrorCode,
+        errorCode: assertObservedErrorCode(res.diagnosticEventsXdr, expectedErrorCode, sent.hash),
       };
     }
     if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) {
@@ -416,6 +431,7 @@ async function submitExpectedDirectFailureOnChain({
 async function main() {
   const server = createRpcServer();
   const manifest = loadManifest();
+  const nativeBenchmarks = loadNativeBenchmarks();
   const xlmSac = nativeXlmSacId();
   const factoryId = manifest.contracts.lifeboatFactory.contractId;
   const verifierId = manifest.contracts.mldsaVerifier.contractId;
@@ -569,18 +585,18 @@ async function main() {
     summary: `predict_address matched deployed C... vault; 100 XLM 25-bucket cap, ML-DSA-65, 3M-ledger TTL`,
   });
 
-  // 4. Fund MAIN vault with 3,000 XLM + 420 EURC
+  // 4. Fund MAIN vault with 3,000 XLM (recorded) + 420 EURC (not recorded)
   const fundMainXlm = await transferFromFund(server, funder, xlmSac, mainId, xlmToStroops(3000));
   await mintSac(server, eurcIssuer, eurcSac, mainId, xlmToStroops(420));
   addProof({
     vaultGroup: "main",
     vaultAddress: mainId,
-    label: "Fund Main Vault (3,000 XLM + 420 EURC)",
+    label: "Fund Main Vault (3,000 XLM)",
     category: "ON_CHAIN_TX",
     txHash: fundMainXlm.hash,
     ledger: fundMainXlm.ledger,
     explorerUrl: fundMainXlm.explorerUrl,
-    summary: "Native XLM SAC + EURC SAC balances credited to Main vault contract",
+    summary: "Native XLM transfer credited 3,000 XLM to the Main vault. The 420 EURC mint is a separate transaction that is not listed here.",
   });
 
   // 5. MAIN Passkey-only transfer within 100 XLM cap (35 XLM -> SUCCESS)
@@ -900,12 +916,12 @@ async function main() {
   addProof({
     vaultGroup: "evacuation",
     vaultAddress: evacId,
-    label: "Deploy & Fund Evacuation Vault (300 XLM + 150 EURC, ML-DSA-44)",
+    label: "Deploy Evacuation Vault (ML-DSA-44)",
     category: "ON_CHAIN_TX",
     txHash: deployEvac.receipt.hash,
     ledger: deployEvac.receipt.ledger,
     explorerUrl: deployEvac.receipt.explorerUrl,
-    summary: "Deployed multi-asset vault pre-committed to cold Lifeboat destination",
+    summary: "Deployed the vault with its Lifeboat address and EURC sweep token set. Funding it with 300 XLM and 150 EURC took separate transactions that are not listed here.",
   });
 
   const evacTx = await invokeWithLifeboatAuth({
@@ -938,7 +954,7 @@ async function main() {
     summary: "Single ML-DSA-44 key swept 300 XLM + 150 EURC to Lifeboat address and locked vault",
   });
 
-  // 17-20. RECOVERY Vault: ML-DSA-87 + spend 65 XLM -> freeze -> initiate -> #17 blocked -> finalize -> verify freeze & allowance!
+  // 17-19. RECOVERY Vault: ML-DSA-87 + spend 65 XLM -> freeze -> initiate -> #17 blocked -> finalize -> verify freeze & allowance!
   const deployRec = await deployVaultViaFactory({
     server,
     feePayer: funder,
@@ -993,13 +1009,13 @@ async function main() {
   addProof({
     vaultGroup: "recovery",
     vaultAddress: recId,
-    label: "Lost Phone Recovery Started (ML-DSA-87 Freeze + 60s Timelock)",
+    label: "Lost Phone Recovery Started (ML-DSA-87, 60s Timelock)",
     category: "ON_CHAIN_TX",
     txHash: recInitTx.hash,
     ledger: recInitTx.ledger,
     explorerUrl: recInitTx.explorerUrl,
     cpuInstructions: recInitTx.cpuInstructions,
-    summary: "Spent 65/100 XLM, froze vault, queued replacement passkey under ML-DSA-87",
+    summary: "Offline ML-DSA-87 key queued a replacement passkey. The earlier 65 XLM spend and the freeze are separate transactions that are not listed here.",
   });
 
   // Premature finalize MUST fail on-chain (#17 RecoveryTimelockActive)
@@ -1057,14 +1073,6 @@ async function main() {
     summary: "Replaced passkey permissionlessly; preserved frozen=true and 35 XLM rolling allowance",
   });
 
-  const txMaxBudget = 400_000_000;
-  const pct = (cpu) => Number(((cpu / txMaxBudget) * 100).toFixed(2));
-  const benchT1 = mainT1.cpuInstructions ?? 3_298_912;
-  const benchT2_44 = 4_805_728;
-  const benchT2 = mainT2.cpuInstructions ?? 5_770_756;
-  const benchV65 = vr65.cpuInstructions ?? 2_559_951;
-  const bench87 = recInitTx.cpuInstructions ?? 7_364_101;
-
   const finalManifest = {
     version: 2,
     network: "testnet",
@@ -1093,49 +1101,14 @@ async function main() {
       },
     },
     recipientPublicKey: recipient.publicKey(),
-    benchmarks: [
-      {
-        path: "Passkey only (transfer within daily limit)",
-        tier: "WebAuthn L3 secp256r1",
-        cpuInstructions: benchT1,
-        pctOfTxBudget: pct(benchT1),
-        txMemoryBytes: 141_084,
-      },
-      {
-        path: "Dual key (passkey + ML-DSA-44 reserve)",
-        tier: "secp256r1 + ML-DSA-44",
-        cpuInstructions: benchT2_44,
-        pctOfTxBudget: pct(benchT2_44),
-        txMemoryBytes: 141_466,
-      },
-      {
-        path: "Dual key (passkey + ML-DSA-65 reserve)",
-        tier: "secp256r1 + ML-DSA-65",
-        cpuInstructions: benchT2,
-        pctOfTxBudget: pct(benchT2),
-        txMemoryBytes: 164_762,
-      },
-      {
-        path: "Dual/PQ high tier (ML-DSA-87)",
-        tier: "secp256r1 + ML-DSA-87",
-        cpuInstructions: bench87,
-        pctOfTxBudget: pct(bench87),
-        txMemoryBytes: 201_370,
-      },
-      {
-        path: "mldsa-verifier.verify_payload_65",
-        tier: "Standalone FIPS 204",
-        cpuInstructions: benchV65,
-        pctOfTxBudget: pct(benchV65),
-        txMemoryBytes: 57_529,
-      },
-    ],
+    benchmarkSource: nativeBenchmarks.benchmarkSource,
+    benchmarks: nativeBenchmarks.benchmarks,
     proofs,
   };
 
   const outDir = resolve(ROOT, "src", "deployments");
   mkdirSync(outDir, { recursive: true });
-  writeFileSync(resolve(outDir, "testnet-proofs.json"), JSON.stringify(finalManifest, null, 2));
+  writeFileSync(PROOFS_PATH, JSON.stringify(finalManifest, null, 2));
   console.log(`Recorded ${proofs.length} Testnet v2 proofs cleanly!`);
 }
 

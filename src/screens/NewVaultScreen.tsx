@@ -1,21 +1,48 @@
-import { useState } from "react";
-import type { VaultAdapter } from "../adapters/VaultAdapter.ts";
+import { useEffect, useState } from "react";
+import type { DeployStage, VaultAdapter } from "../adapters/VaultAdapter.ts";
+import type { ActionLock } from "../domain/actionLock.ts";
+import { formatXlmAmount, limitWording, middleTruncate, xlmToStroops } from "../domain/format.ts";
 import type { PqTier, SignerMode } from "../domain/types.ts";
 import {
   generateRecoverySheetKey,
+  normalizeSheetSymbols,
   type DerivedPqKeypair,
 } from "../keys/recoverySheet.ts";
 import { AddressChip } from "../ui/AddressChip.tsx";
 import { RecoverySheetCard } from "../ui/RecoverySheetCard.tsx";
 import type { AppRoute } from "../ui/TopNavBar.tsx";
 
+/** Why leaving the screen now would lose something. */
+export type NewVaultHold = "deploying" | "unsaved_key" | "unsaved_sheet" | null;
+
 interface NewVaultScreenProps {
   adapter: VaultAdapter;
+  /** True while any action runs in this tab, including one started on another page. */
+  actionBusy: boolean;
+  actionLock: ActionLock;
   onDeployed: (sheetCode: string) => Promise<void>;
+  onHoldChange: (hold: NewVaultHold) => void;
   onNavigate: (route: AppRoute) => void;
 }
 
-export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScreenProps) {
+function readLimit(input: string): { text: string; error: string | null } {
+  if (!input.trim()) return { text: "no", error: "Enter a passkey limit." };
+  try {
+    return { text: formatXlmAmount(xlmToStroops(input)), error: null };
+  } catch (err) {
+    return { text: "no", error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export function NewVaultScreen({
+  adapter,
+  actionBusy,
+  actionLock,
+  onDeployed,
+  onHoldChange,
+  onNavigate,
+}: NewVaultScreenProps) {
+  const isMock = adapter.modeName === "mock";
   const [label, setLabel] = useState("Operating treasury");
   const [dailyLimitXlm, setDailyLimitXlm] = useState("100");
   const [windowSecs, setWindowSecs] = useState(86_400);
@@ -34,14 +61,32 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
   const [seedXlm, setSeedXlm] = useState("1000");
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [stage, setStage] = useState<DeployStage | null>(null);
 
   const [deployedReceipt, setDeployedReceipt] = useState<{
     vaultAddress: string;
+    offlineKey: DerivedPqKeypair;
     lifeboatAddress: string;
     generatedLifeboatSecret?: string;
+    passkeySaved: boolean;
+    seedError?: string;
   } | null>(null);
+  const [lifeboatKeySaved, setLifeboatKeySaved] = useState(false);
+  const [sheetSaved, setSheetSaved] = useState(false);
   const [showLbSecret, setShowLbSecret] = useState(false);
   const [copiedLbSecret, setCopiedLbSecret] = useState(false);
+
+  let hold: NewVaultHold = null;
+  if (!deployedReceipt) {
+    if (busy) hold = "deploying";
+  } else if (!isMock) {
+    if (deployedReceipt.generatedLifeboatSecret && !lifeboatKeySaved) hold = "unsaved_key";
+    else if (!sheetSaved) hold = "unsaved_sheet";
+  }
+  useEffect(() => {
+    onHoldChange(hold);
+    return () => onHoldChange(null);
+  }, [hold, onHoldChange]);
 
   const handleTierSwitch = (nextTier: PqTier) => {
     setPqTier(nextTier);
@@ -50,12 +95,33 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
   };
 
   const sheetVerified =
-    skipSheetCheck || confirmGroup4.trim().toUpperCase() === (groups[3] ?? "");
+    skipSheetCheck || normalizeSheetSymbols(confirmGroup4) === groups[3];
+  const limit = readLimit(dailyLimitXlm);
+  const { name: limitName, per: limitPer } = limitWording(windowSecs);
+
+  const deploySteps: Array<{ stage: DeployStage; label: string }> = [
+    {
+      stage: "passkey",
+      label: passkeyMode === "hardware" ? "Confirm the passkey on your device" : "Create the simulated passkey",
+    },
+    { stage: "fee_account", label: isMock ? "Set up a simulated fee account" : "Fund a Testnet fee account" },
+    ...(lifeboatMode === "auto"
+      ? [{ stage: "lifeboat_account" as const, label: "Create the lifeboat account" }]
+      : []),
+    { stage: "deploy", label: "Deploy the vault contract" },
+    { stage: "seed", label: "Send the opening balance" },
+  ];
+  const activeStep = deploySteps.findIndex((s) => s.stage === stage);
 
   const handleSubmit = async () => {
     setErrMsg(null);
+    setStage(null);
     if (!sheetVerified) {
       setErrMsg("Confirm Group 4 from your printed recovery sheet, or choose Testnet evaluation skip.");
+      return;
+    }
+    if (limit.error) {
+      setErrMsg(`Passkey limit: ${limit.error}`);
       return;
     }
     if (lifeboatMode === "custom" && !customLifeboat.trim()) {
@@ -65,24 +131,31 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
 
     setBusy(true);
     try {
-      const deployed = await adapter.deployVault({
-        label: label.trim() || "Operating treasury",
-        dailyLimitXlm,
-        windowSecs,
-        recoveryDelaySecs: 60,
-        lifeboatDelaySecs: 60,
-        passkeyMode,
-        offlineKey,
-        lifeboatAddress: lifeboatMode === "custom" ? customLifeboat.trim() : "",
-        createLifeboatIfEmpty: lifeboatMode === "auto",
-        seedXlm,
-      });
-      await onDeployed(offlineKey.sheetCode ?? "");
+      const deployed = await actionLock.run(() =>
+        adapter.deployVault({
+          label: label.trim() || "Operating treasury",
+          dailyLimitXlm,
+          windowSecs,
+          recoveryDelaySecs: 60,
+          lifeboatDelaySecs: 60,
+          passkeyMode,
+          offlineKey,
+          lifeboatAddress: lifeboatMode === "custom" ? customLifeboat.trim() : "",
+          createLifeboatIfEmpty: lifeboatMode === "auto",
+          seedXlm,
+          onProgress: setStage,
+        }),
+      );
+      // Show the one-time key first: refreshing the ledger can be slow and must not delay it.
       setDeployedReceipt({
         vaultAddress: deployed.vaultAddress,
+        offlineKey: deployed.offlineKey,
         lifeboatAddress: deployed.lifeboatAddress,
         generatedLifeboatSecret: deployed.generatedLifeboatSecret,
+        passkeySaved: deployed.passkeySaved,
+        seedError: deployed.seedError,
       });
+      await onDeployed(deployed.offlineKey.sheetCode ?? "");
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -98,9 +171,37 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
             Vault ready
           </h1>
           <p className="mt-1 text-[14px] text-[var(--ink-2)]">
-            Print your recovery sheet again if you want the final deployed contract address embedded in its QR code.
+            Save or print the recovery sheet below again. This version includes the vault address, which you need to recover on a new device.
           </p>
         </div>
+
+        {!deployedReceipt.passkeySaved && (
+          <div
+            role="alert"
+            className="p-3 text-[13px]"
+            style={{
+              backgroundColor: "var(--refused-soft)",
+              border: "1px solid var(--refused)",
+              color: "var(--refused)",
+            }}
+          >
+            This browser blocked saving the passkey, so it stops working here when you close this tab. Keep the recovery sheet below: it is how you regain access.
+          </div>
+        )}
+
+        {deployedReceipt.seedError && (
+          <div
+            role="alert"
+            className="p-3 text-[13px]"
+            style={{
+              backgroundColor: "var(--refused-soft)",
+              border: "1px solid var(--refused)",
+              color: "var(--refused)",
+            }}
+          >
+            The vault is live, but the opening transfer was not confirmed. Check the balance in the vault ledger. If it is empty, send Testnet XLM to the vault contract address below. ({deployedReceipt.seedError})
+          </div>
+        )}
 
         <div className="grid grid-cols-1 gap-3 border border-[var(--rule)] bg-[var(--paper-raised)] p-4 text-[13px] sm:grid-cols-2">
           <div>
@@ -129,10 +230,12 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="font-semibold text-[var(--ink)]">
-                  One-time Testnet lifeboat secret key
+                  {isMock ? "Simulated lifeboat secret key" : "One-time Testnet lifeboat secret key"}
                 </div>
                 <p className="mt-0.5 text-[12px] text-[var(--ink-2)]">
-                  Not saved in localStorage. Back up this key once if you want to spend swept funds later from {deployedReceipt.lifeboatAddress.slice(0, 6)}...{deployedReceipt.lifeboatAddress.slice(-6)}.
+                  {isMock
+                    ? "Preview only. No account was created and it holds no funds. On Testnet, this is the one time you would see this key."
+                    : `Save this now. It is shown only once, and without it anything abandon ship sends to ${middleTruncate(deployedReceipt.lifeboatAddress, 6, 6)} is lost.`}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 text-[12px]">
@@ -146,9 +249,13 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard.writeText(deployedReceipt.generatedLifeboatSecret ?? "");
-                    setCopiedLbSecret(true);
-                    setTimeout(() => setCopiedLbSecret(false), 1800);
+                    void navigator.clipboard.writeText(deployedReceipt.generatedLifeboatSecret ?? "").then(
+                      () => {
+                        setCopiedLbSecret(true);
+                        setTimeout(() => setCopiedLbSecret(false), 1800);
+                      },
+                      () => setShowLbSecret(true),
+                    );
                   }}
                   className="px-2.5 py-1 font-medium text-[var(--ink)]"
                   style={{
@@ -174,6 +281,7 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
                     a.download = `lifeboat-destination-${deployedReceipt.lifeboatAddress.slice(0, 8)}.txt`;
                     a.click();
                     URL.revokeObjectURL(url);
+                    setLifeboatKeySaved(true);
                   }}
                   className="px-2.5 py-1 font-medium text-[var(--ink)]"
                   style={{
@@ -186,6 +294,9 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
               </div>
             </div>
             <div
+              tabIndex={0}
+              role="region"
+              aria-label="Lifeboat account secret key"
               className="overflow-x-auto px-3 py-2 font-ledger-mono text-[12px] text-[var(--ink)]"
               style={{
                 backgroundColor: "var(--paper)",
@@ -197,13 +308,26 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
                 ? deployedReceipt.generatedLifeboatSecret
                 : `${deployedReceipt.generatedLifeboatSecret.slice(0, 6)}••••••••••••••••••••••••••••••••••••••••••${deployedReceipt.generatedLifeboatSecret.slice(-6)}`}
             </div>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-[13px] text-[var(--ink)]">
+              <input
+                type="checkbox"
+                checked={lifeboatKeySaved}
+                onChange={(e) => setLifeboatKeySaved(e.target.checked)}
+              />
+              <span>I have saved this key</span>
+            </label>
           </div>
         )}
 
         <RecoverySheetCard
-          offlineKey={offlineKey}
+          offlineKey={deployedReceipt.offlineKey}
           vaultAddress={deployedReceipt.vaultAddress}
+          onSaved={() => setSheetSaved(true)}
         />
+        <label className="inline-flex cursor-pointer items-center gap-2 text-[13px] text-[var(--ink)]">
+          <input type="checkbox" checked={sheetSaved} onChange={(e) => setSheetSaved(e.target.checked)} />
+          <span>I have saved or printed this recovery sheet</span>
+        </label>
 
         <div className="flex justify-end">
           <button
@@ -238,12 +362,15 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
         {/* Step 1 */}
         <section className="space-y-4 border-b border-[var(--rule)] pb-7">
           <h2 className="font-ledger-serif text-[20px] font-semibold text-[var(--ink)]">
-            1. Name and daily passkey limit
+            1. Name and passkey limit
           </h2>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label className="block text-[13px] font-medium text-[var(--ink)]">Vault label</label>
+              <label htmlFor="vault-label" className="block text-[13px] font-medium text-[var(--ink)]">
+                Vault label
+              </label>
               <input
+                id="vault-label"
                 type="text"
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
@@ -257,10 +384,11 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
             </div>
 
             <div>
-              <label className="block text-[13px] font-medium text-[var(--ink)]">
+              <label htmlFor="rolling-window" className="block text-[13px] font-medium text-[var(--ink)]">
                 Rolling window
               </label>
               <select
+                id="rolling-window"
                 value={windowSecs}
                 onChange={(e) => setWindowSecs(Number(e.target.value))}
                 className="mt-1.5 w-full px-3 py-2 text-[14px] text-[var(--ink)]"
@@ -277,14 +405,15 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
           </div>
 
           <div>
-            <label className="block text-[13px] font-medium text-[var(--ink)]">
-              Daily passkey limit (XLM / day)
-            </label>
-            <div className="mt-1.5 flex flex-wrap items-center gap-2">
+            <div id="daily-limit-label" className="text-[13px] font-medium text-[var(--ink)]">
+              {limitName.charAt(0).toUpperCase() + limitName.slice(1)} (XLM / {limitPer})
+            </div>
+            <div role="group" aria-labelledby="daily-limit-label" className="mt-1.5 flex flex-wrap items-center gap-2">
               {["100", "500", "1000"].map((preset) => (
                 <button
                   key={preset}
                   type="button"
+                  aria-pressed={dailyLimitXlm === preset}
                   onClick={() => setDailyLimitXlm(preset)}
                   className="px-3.5 py-1.5 text-[13px] font-medium tnum"
                   style={{
@@ -299,7 +428,7 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
                 </button>
               ))}
               <div
-                className="inline-flex items-center px-3 py-1.5"
+                className="field-shell inline-flex items-center px-3 py-1.5"
                 style={{
                   backgroundColor: "var(--paper-raised)",
                   border: "1px solid var(--rule-strong)",
@@ -310,12 +439,20 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
                   type="text"
                   value={dailyLimitXlm}
                   onChange={(e) => setDailyLimitXlm(e.target.value)}
-                  aria-label="Custom daily cap in XLM"
+                  inputMode="decimal"
+                  aria-label={`Custom limit in XLM per ${limitPer}`}
+                  aria-invalid={limit.error !== null}
+                  aria-describedby={limit.error ? "limit-error" : undefined}
                   className="w-20 bg-transparent text-[13px] text-[var(--ink)] outline-none tnum"
                 />
-                <span className="ml-1.5 text-[12px] text-[var(--ink-2)]">XLM / day</span>
+                <span className="ml-1.5 text-[12px] text-[var(--ink-2)]">XLM / {limitPer}</span>
               </div>
             </div>
+            {limit.error && (
+              <p id="limit-error" role="alert" className="mt-1.5 text-[12px] text-[var(--refused)]">
+                {limit.error}
+              </p>
+            )}
           </div>
         </section>
 
@@ -327,8 +464,9 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <button
               type="button"
+              aria-pressed={passkeyMode === "virtual"}
               onClick={() => setPasskeyMode("virtual")}
-              className="p-4 text-left"
+              className="flex flex-col items-start p-4 text-left"
               style={{
                 backgroundColor: "var(--paper-raised)",
                 border: `2px solid ${
@@ -341,14 +479,15 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
                 Simulated Testnet P-256
               </div>
               <p className="mt-1 text-[13px] text-[var(--ink-2)]">
-                In-memory secp256r1 authenticator setting UP+UV flags for hardware-free evaluation on Testnet.
+                Software secp256r1 key saved in this browser's storage. It sets the UP and UV flags, so you can evaluate without a security key.
               </p>
             </button>
 
             <button
               type="button"
+              aria-pressed={passkeyMode === "hardware"}
               onClick={() => setPasskeyMode("hardware")}
-              className="p-4 text-left"
+              className="flex flex-col items-start p-4 text-left"
               style={{
                 backgroundColor: "var(--paper-raised)",
                 border: `2px solid ${
@@ -376,19 +515,21 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
             <div className="flex items-center gap-2 text-[12px]">
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => handleTierSwitch(pqTier === 65 ? 44 : 65)}
-                className="underline text-[var(--ink-2)] hover:text-[var(--ink)]"
+                className="underline text-[var(--ink-2)] hover:text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 Use ML-DSA-{pqTier === 65 ? "44" : "65"}
               </button>
               <span className="text-[var(--rule-strong)]">·</span>
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => {
                   setOfflineKey(generateRecoverySheetKey(pqTier));
                   setConfirmGroup4("");
                 }}
-                className="underline text-[var(--ink-2)] hover:text-[var(--ink)]"
+                className="underline text-[var(--ink-2)] hover:text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 Generate fresh seed
               </button>
@@ -453,6 +594,7 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
           <div className="flex flex-wrap gap-3">
             <button
               type="button"
+              aria-pressed={lifeboatMode === "auto"}
               onClick={() => setLifeboatMode("auto")}
               className="px-3.5 py-2 text-[13px] font-medium"
               style={{
@@ -467,6 +609,7 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
             </button>
             <button
               type="button"
+              aria-pressed={lifeboatMode === "custom"}
               onClick={() => setLifeboatMode("custom")}
               className="px-3.5 py-2 text-[13px] font-medium"
               style={{
@@ -487,6 +630,7 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
                 type="text"
                 value={customLifeboat}
                 onChange={(e) => setCustomLifeboat(e.target.value)}
+                aria-label="Lifeboat address"
                 placeholder="G... or C..."
                 className="w-full px-3 py-2 font-ledger-mono text-[13px] text-[var(--ink)]"
                 style={{
@@ -495,11 +639,11 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
                   borderRadius: "var(--r-control)",
                 }}
               />
-              <p className="text-[12px] text-[var(--ink-3)]">
-                Tip: point to another post-quantum C... Lifeboat vault for end-to-end quantum custody if classical ECC fails.
-              </p>
             </div>
           )}
+          <p className="text-[12px] text-[var(--ink-2)]">
+            A G... lifeboat is protected by classical ed25519 only. For a post-quantum exit, use the C... address of another Lifeboat vault.
+          </p>
         </section>
 
         {/* Step 5 */}
@@ -516,7 +660,7 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
           >
             <div>
               Tx 1: Factory <code className="font-ledger-mono text-[var(--ink)]">deploy</code>{" "}
-              (salt bound to your passkey, ML-DSA-{pqTier} key, {dailyLimitXlm}.00 XLM cap, and lifeboat address).
+              (salt bound to your passkey, ML-DSA-{pqTier} key, {limit.text} limit, and lifeboat address).
             </div>
             <div>
               Tx 2: Seed vault with{" "}
@@ -535,8 +679,39 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
             </div>
           </div>
 
+          {activeStep >= 0 && (
+            <ol role="status" className="space-y-1 text-[13px]">
+              {deploySteps.map((step, idx) => {
+                const done = idx < activeStep;
+                const current = idx === activeStep;
+                const state = done ? "Done" : !current ? "Waiting" : busy ? "In progress" : "Stopped here";
+                return (
+                  <li
+                    key={step.stage}
+                    className="flex items-baseline justify-between gap-3"
+                    style={{ color: current ? "var(--ink)" : "var(--ink-2)", fontWeight: current ? 600 : 400 }}
+                  >
+                    <span>{step.label}</span>
+                    <span
+                      className="shrink-0"
+                      style={{
+                        color: done ? "var(--posted)" : current && !busy ? "var(--refused)" : undefined,
+                      }}
+                    >
+                      {state}
+                    </span>
+                  </li>
+                );
+              })}
+              {busy && (
+                <li className="pt-1 text-[12px] text-[var(--ink-2)]">Keep this tab open until the vault is ready.</li>
+              )}
+            </ol>
+          )}
+
           {errMsg && (
             <div
+              role="alert"
               className="p-3 text-[13px]"
               style={{
                 backgroundColor: "var(--refused-soft)",
@@ -562,7 +737,7 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
 
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || actionBusy}
               onClick={() => void handleSubmit()}
               className="px-6 py-2.5 text-[14px] font-semibold transition hover:opacity-95 disabled:opacity-50"
               style={{
@@ -571,7 +746,7 @@ export function NewVaultScreen({ adapter, onDeployed, onNavigate }: NewVaultScre
                 borderRadius: "var(--r-control)",
               }}
             >
-              {busy ? "Deploying..." : "Deploy Lifeboat vault"}
+              {busy ? "Deploying..." : actionBusy ? "Waiting for the current action..." : "Deploy Lifeboat vault"}
             </button>
           </div>
         </section>

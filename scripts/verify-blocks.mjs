@@ -30,12 +30,25 @@ import { encodeLifeboatSignature, encodePasskeySignerV2 } from "../src/lib/sorob
 const ROOT = resolve(import.meta.dirname, "..");
 const PROOFS_PATH = resolve(ROOT, "src", "deployments", "testnet-proofs.json");
 const HORIZON_URL = "https://horizon-testnet.stellar.org";
+const REQUEST_TIMEOUT_MS = 15_000;
+
+async function retry(fn, attempts = 3) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt === attempts) throw err;
+      await new Promise((r) => setTimeout(r, 1200 * attempt));
+    }
+  }
+}
 
 async function fetchRpcHealth() {
   const res = await fetch(TESTNET_RPC_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getHealth" }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new Error(`RPC getHealth HTTP ${res.status}`);
@@ -48,17 +61,15 @@ async function fetchRpcHealth() {
 }
 
 async function fetchHorizonTx(hash) {
-  for (let retry = 0; retry < 3; retry++) {
-    const res = await fetch(`${HORIZON_URL}/transactions/${hash}`);
-    if (res.ok) {
-      return await res.json();
-    }
-    if (retry === 2) {
+  return retry(async () => {
+    const res = await fetch(`${HORIZON_URL}/transactions/${hash}`, {
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!res.ok) {
       throw new Error(`Horizon GET /transactions/${hash} failed with HTTP ${res.status}`);
     }
-    await new Promise((r) => setTimeout(r, 1200));
-  }
-  throw new Error(`Unreachable Horizon retry loop for ${hash}`);
+    return res.json();
+  });
 }
 
 async function verifyEmptyAuthInitiateRecoveryFailsWith7(server, mainVaultId) {
@@ -129,7 +140,7 @@ async function verifyEmptyAuthInitiateRecoveryFailsWith7(server, mainVaultId) {
     throw new Error("Security failure: unauthenticated initiate_recovery unexpectedly succeeded");
   }
   const errText = "error" in sim2 ? String(sim2.error) : "";
-  const parsed = new SorobanPolicyError(errText, "events" in sim2 ? sim2.events : undefined, true);
+  const parsed = new SorobanPolicyError(errText, "events" in sim2 ? sim2.events : undefined, "lifeboat");
   if (parsed.code !== 7) {
     throw new Error(`Expected contract error #7 (QuantumCoSignRequired), got ${parsed.code ?? errText}`);
   }
@@ -142,31 +153,32 @@ async function main() {
   }
   const manifest = JSON.parse(readFileSync(PROOFS_PATH, "utf8"));
   const server = createRpcServer();
-  const forceHorizon = process.env.FORCE_HORIZON === "1";
 
-  const health = await fetchRpcHealth();
-  console.log(
-    `RPC_HEALTH: status=${health.status} latestLedger=${health.latestLedger} oldestLedger=${health.oldestLedger} retentionWindow=${health.ledgerRetentionWindow}`,
-  );
+  let rpcError = null;
+  try {
+    const health = await retry(fetchRpcHealth);
+    console.log(
+      `RPC_HEALTH: status=${health.status} latestLedger=${health.latestLedger} oldestLedger=${health.oldestLedger} retentionWindow=${health.ledgerRetentionWindow}`,
+    );
+  } catch (err) {
+    rpcError = err;
+    console.warn(`RPC_UNREACHABLE: ${err.message}. Checking the recorded proofs through Horizon only.`);
+  }
+  const useHorizon = rpcError !== null || process.env.FORCE_HORIZON === "1";
 
   // 1. Verify every recorded on-chain tx hash (Soroban RPC inside retention window, Horizon archival fallback beyond it)
   let rpcCount = 0;
   let horizonCount = 0;
   for (const item of manifest.proofs) {
     let tx = null;
-    if (!forceHorizon) {
-      for (let retry = 0; retry < 3; retry++) {
-        try {
-          tx = await server.getTransaction(item.txHash);
-          break;
-        } catch (err) {
-          if (retry === 2) throw err;
-          await new Promise((r) => setTimeout(r, 1200));
-        }
-      }
+    if (!useHorizon) {
+      tx = await retry(() => server.getTransaction(item.txHash)).catch((err) => {
+        console.warn(`RPC lookup failed for Step ${item.step} (${err.message}); using Horizon.`);
+        return null;
+      });
     }
 
-    if (!forceHorizon && tx && tx.status !== rpc.Api.GetTransactionStatus.NOT_FOUND) {
+    if (tx && tx.status !== rpc.Api.GetTransactionStatus.NOT_FOUND) {
       if (tx.ledger !== item.ledger) {
         throw new Error(`Ledger mismatch on Step ${item.step}: expected ${item.ledger}, got ${tx.ledger}`);
       }
@@ -227,6 +239,12 @@ async function main() {
   );
   if (horizonCount > 0) {
     console.log("HORIZON_CAVEAT: Horizon verifies ledger, successful=false, and txFailed/invokeHostFunctionTrapped XDR; inspect Stellar Expert links for diagnostic contract error numbers.");
+  }
+
+  if (rpcError) {
+    throw new Error(
+      `RPC is unreachable (${rpcError.message}), so the live vault states and policy probes were NOT checked. Run again later.`,
+    );
   }
 
   // 2. Verify live Testnet contract states for showcase vaults

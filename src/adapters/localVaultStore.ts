@@ -48,12 +48,14 @@ function readJson(store: KeyValueStore | null, key: string): unknown {
   }
 }
 
-function writeJson(store: KeyValueStore | null, key: string, value: unknown): void {
-  if (!store) return;
+function writeJson(store: KeyValueStore | null, key: string, value: unknown): boolean {
+  if (!store) return false;
   try {
     store.setItem(key, JSON.stringify(value));
+    return true;
   } catch {
     // Storage full or disabled: the session keeps working from memory.
+    return false;
   }
 }
 
@@ -89,33 +91,74 @@ export function loadUserVaults(store: KeyValueStore | null): StoredUserVault[] {
   return Array.isArray(parsed) ? parsed.filter(isStoredUserVault) : [];
 }
 
-export function saveUserVault(store: KeyValueStore | null, entry: StoredUserVault): void {
+export function saveUserVault(store: KeyValueStore | null, entry: StoredUserVault): boolean {
   const rest = loadUserVaults(store).filter((v) => v.vaultAddress !== entry.vaultAddress);
-  writeJson(store, STORAGE_KEYS.vaults, [entry, ...rest]);
+  return writeJson(store, STORAGE_KEYS.vaults, [entry, ...rest]);
 }
 
-export function loadPendingReplacements(store: KeyValueStore | null): Map<string, PendingReplacement> {
+function isPendingReplacement(value: unknown): value is PendingReplacement {
+  return (
+    isRecord(value) &&
+    isPasskeyIdentity(value.passkey) &&
+    typeof value.createdAtSec === "number" &&
+    Number.isFinite(value.createdAtSec)
+  );
+}
+
+/** Two tabs can each prepare a replacement for one vault, and only the ledger decides which one counts. */
+export function loadPendingReplacements(store: KeyValueStore | null): Map<string, PendingReplacement[]> {
   const parsed = readJson(store, STORAGE_KEYS.pendingReplacements);
-  const out = new Map<string, PendingReplacement>();
+  const out = new Map<string, PendingReplacement[]>();
   if (!isRecord(parsed)) return out;
-  for (const [vaultId, entry] of Object.entries(parsed)) {
-    if (
-      isRecord(entry) &&
-      isPasskeyIdentity(entry.passkey) &&
-      typeof entry.createdAtSec === "number" &&
-      Number.isFinite(entry.createdAtSec)
-    ) {
-      out.set(vaultId, { passkey: entry.passkey, createdAtSec: entry.createdAtSec });
-    }
+  for (const [vaultId, saved] of Object.entries(parsed)) {
+    // Earlier versions stored a single entry instead of a list.
+    const entries = (Array.isArray(saved) ? saved : [saved])
+      .filter(isPendingReplacement)
+      .map(({ passkey, createdAtSec }) => ({ passkey, createdAtSec }));
+    if (entries.length > 0) out.set(vaultId, entries);
   }
   return out;
 }
 
 export function savePendingReplacements(
   store: KeyValueStore | null,
-  pending: Map<string, PendingReplacement>,
+  pending: Map<string, PendingReplacement[]>,
+): boolean {
+  return writeJson(store, STORAGE_KEYS.pendingReplacements, Object.fromEntries(pending));
+}
+
+// Another tab may have written since this one loaded, so each change below starts from storage.
+
+export function putPendingReplacement(
+  store: KeyValueStore | null,
+  vaultId: string,
+  entry: PendingReplacement,
+): boolean {
+  const saved = loadPendingReplacements(store);
+  return savePendingReplacements(store, saved.set(vaultId, [entry, ...(saved.get(vaultId) ?? [])]));
+}
+
+/** Removes this exact passkey only, so one saved by another tab survives. */
+export function removePendingReplacement(
+  store: KeyValueStore | null,
+  vaultId: string,
+  passkeyPubkeyHex: string,
 ): void {
-  writeJson(store, STORAGE_KEYS.pendingReplacements, Object.fromEntries(pending));
+  const saved = loadPendingReplacements(store);
+  const kept = (saved.get(vaultId) ?? []).filter((p) => p.passkey.pubkeyHex !== passkeyPubkeyHex);
+  if (kept.length > 0) saved.set(vaultId, kept);
+  else saved.delete(vaultId);
+  savePendingReplacements(store, saved);
+}
+
+export function addWatchedVault(store: KeyValueStore | null, id: string): void {
+  const saved = loadWatchedVaults(store);
+  if (!saved.includes(id)) saveWatchedVaults(store, [id, ...saved]);
+}
+
+export function removeWatchedVault(store: KeyValueStore | null, id: string): void {
+  const saved = loadWatchedVaults(store);
+  if (saved.includes(id)) saveWatchedVaults(store, saved.filter((v) => v !== id));
 }
 
 export function loadWatchedVaults(store: KeyValueStore | null): string[] {

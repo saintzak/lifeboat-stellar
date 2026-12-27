@@ -12,6 +12,16 @@ export interface RollingAllowanceView {
   remainingStroops: bigint;
 }
 
+/** A ledger normally closed a few seconds ago. More than this means the device clock is wrong. */
+const NORMAL_LEDGER_AGE_SECS = 10;
+
+/** Seconds to add to the device clock so limits and countdowns follow the ledger, which decides them. */
+export function ledgerClockOffset(ledgerCloseSec: number, deviceNowSec: number): number {
+  if (!Number.isFinite(ledgerCloseSec) || ledgerCloseSec <= 0) return 0;
+  const age = deviceNowSec - ledgerCloseSec;
+  return age >= 0 && age <= NORMAL_LEDGER_AGE_SECS ? 0 : -age;
+}
+
 /**
  * Mirrors Soroban `contracts/lifeboat-account/src/allowance.rs` cleanly:
  * active buckets sit strictly in `(currentBucket - 25 .. currentBucket]`.
@@ -21,8 +31,9 @@ export function computeRollingAllowanceView(
   nowSec: number,
 ): RollingAllowanceView {
   const bucketSecs = Math.max(10, status.policy.bucketSecs || Math.floor(status.policy.windowSecs / 24));
-  const currentBucket = Math.floor(nowSec / bucketSecs);
   const storedHead = status.allowance.headBucket;
+  // The contract never moves its head back, so a slow local clock must not hide recent spending.
+  const currentBucket = Math.max(Math.floor(nowSec / bucketSecs), storedHead);
   const raw = status.allowance.buckets;
 
   const orderedBuckets: bigint[] = new Array<bigint>(ALLOWANCE_BUCKETS).fill(0n);

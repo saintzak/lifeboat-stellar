@@ -1,5 +1,6 @@
 import { DownloadSimple, Printer } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
+import { UNDEPLOYED_PLACEHOLDER } from "../domain/vaultAddress.ts";
 import {
   renderRecoverySheetQrSvg,
   type DerivedPqKeypair,
@@ -9,11 +10,17 @@ import { SealDisc } from "./Marks.tsx";
 interface RecoverySheetCardProps {
   offlineKey: DerivedPqKeypair;
   vaultAddress?: string;
+  /** Fits a dialog: drops the QR code on screen but keeps it on paper. */
+  compact?: boolean;
+  /** Called after the sheet is written to a file. Printing cannot be confirmed by the browser. */
+  onSaved?: () => void;
 }
 
 export function RecoverySheetCard({
   offlineKey,
-  vaultAddress = "NEW_VAULT_SALT_BOUND",
+  vaultAddress,
+  compact = false,
+  onSaved,
 }: RecoverySheetCardProps) {
   const [qrSvg, setQrSvg] = useState<string>("");
   const groups = (offlineKey.sheetCode ?? "").split("-").filter(Boolean);
@@ -21,7 +28,7 @@ export function RecoverySheetCard({
   useEffect(() => {
     let cancelled = false;
     if (!offlineKey.sheetCode) return;
-    void renderRecoverySheetQrSvg(offlineKey.sheetCode, vaultAddress)
+    void renderRecoverySheetQrSvg(offlineKey.sheetCode, vaultAddress ?? UNDEPLOYED_PLACEHOLDER)
       .then((svg) => {
         if (!cancelled) setQrSvg(svg);
       })
@@ -34,7 +41,7 @@ export function RecoverySheetCard({
   const handleDownloadTxt = () => {
     const content = [
       "LIFEBOAT POST-QUANTUM RECOVERY SHEET (KEEP OFFLINE IN SAFE)",
-      `Vault: ${vaultAddress}`,
+      `Vault: ${vaultAddress ?? "not created yet, save this sheet again after deployment"}`,
       `Algorithm: NIST FIPS 204 ML-DSA-${offlineKey.tier}`,
       `Key Fingerprint: ${offlineKey.fingerprint}`,
       `Public Key SHA-256: ${offlineKey.sha256Hex}`,
@@ -49,14 +56,15 @@ export function RecoverySheetCard({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `lifeboat-recovery-sheet-${offlineKey.fingerprint}.txt`;
+    a.download = `lifeboat-recovery-sheet-${offlineKey.fingerprint}-${vaultAddress ? vaultAddress.slice(0, 6) : "before-deploy"}.txt`;
     a.click();
     URL.revokeObjectURL(url);
+    onSaved?.();
   };
 
   return (
     <div
-      className="print-only-sheet p-5"
+      className={`print-only-sheet ${compact ? "p-4" : "p-5"}`}
       style={{
         backgroundColor: "var(--paper-raised)",
         border: "1px solid var(--rule-strong)",
@@ -103,7 +111,7 @@ export function RecoverySheetCard({
         </div>
       </div>
 
-      <div className="mt-4 grid grid-cols-1 gap-5 md:grid-cols-[1fr_144px]">
+      <div className={`mt-4 grid grid-cols-1 gap-5 ${compact ? "" : "md:grid-cols-[1fr_144px]"}`}>
         <div>
           <div className="flex flex-wrap gap-x-6 gap-y-1 text-[12px] text-[var(--ink-2)]">
             <span>
@@ -115,6 +123,15 @@ export function RecoverySheetCard({
             <span>
               Tier: <strong className="font-medium text-[var(--ink)]">ML-DSA-{offlineKey.tier}</strong>
             </span>
+          </div>
+
+          <div className="mt-1 text-[12px] text-[var(--ink-2)]">
+            Vault address:{" "}
+            {vaultAddress ? (
+              <strong className="break-all font-ledger-mono font-medium text-[var(--ink)]">{vaultAddress}</strong>
+            ) : (
+              "not created yet. Save this sheet again after deployment to include it."
+            )}
           </div>
 
           <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -137,11 +154,12 @@ export function RecoverySheetCard({
           </div>
         </div>
 
-        <div className="flex flex-col items-center justify-center">
+        <div className={`${compact ? "hidden print:flex" : "flex"} flex-col items-center justify-center`}>
           {qrSvg ? (
             <div
               className="h-[132px] w-[132px] border border-[var(--rule)] bg-[var(--paper-raised)] p-1.5 [&>svg]:h-full [&>svg]:w-full"
               dangerouslySetInnerHTML={{ __html: qrSvg }}
+              role="img"
               aria-label="Recovery sheet QR code"
             />
           ) : (

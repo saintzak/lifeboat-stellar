@@ -1,26 +1,36 @@
 import { ArrowSquareOut, CheckCircle, WarningCircle } from "@phosphor-icons/react";
-import { useEffect, useState } from "react";
-import type { VaultAdapter } from "../adapters/VaultAdapter.ts";
+import { useEffect, useRef, useState } from "react";
+import { assertActiveVault, type ActionReceiptResult, type VaultAdapter } from "../adapters/VaultAdapter.ts";
 import { MOCK_DEMO_SHEET_CODE } from "../adapters/mockAdapter.ts";
+import type { ActionLock } from "../domain/actionLock.ts";
+import { computeRollingAllowanceView } from "../domain/allowance.ts";
 import {
   formatClockTime,
   formatDurationShort,
   formatFingerprint,
+  formatXlm,
   formatXlmAmount,
+  limitWording,
   middleTruncate,
   xlmToStroops,
 } from "../domain/format.ts";
-import { evaluateSendDecision } from "../domain/policy.ts";
+import { evaluateSendDecision, sheetForSend } from "../domain/policy.ts";
+import { PRODUCT_TAGLINE } from "../domain/product.ts";
+import { TxOutcomeUnknownError } from "../domain/txOutcome.ts";
 import type { VaultLogEntry, VaultSnapshot } from "../domain/types.ts";
 import {
   generateRecoverySheetKey,
+  normalizeSheetSymbols,
   parseOfflineRecoveryInput,
+  sheetCodeForVault,
   type DerivedPqKeypair,
 } from "../keys/recoverySheet.ts";
+import { ActionNotice, type ActionNoticeContent } from "../ui/ActionNotice.tsx";
 import { AddressChip } from "../ui/AddressChip.tsx";
 import { BulkheadGauge } from "../ui/BulkheadGauge.tsx";
 import { HoldButton } from "../ui/HoldButton.tsx";
 import { PasskeyGlyph, SealDisc } from "../ui/Marks.tsx";
+import { RecoverySheetCard } from "../ui/RecoverySheetCard.tsx";
 import { RefillStrip } from "../ui/RefillStrip.tsx";
 import { SheetModal } from "../ui/SheetModal.tsx";
 import type { AppRoute } from "../ui/TopNavBar.tsx";
@@ -37,6 +47,7 @@ type ActiveSheet =
   | { kind: "verify_sheet" }
   | { kind: "rotate_offline" }
   | { kind: "propose_lifeboat" }
+  | { kind: "cancel_lifeboat" }
   | { kind: "abandon_ship" };
 
 interface VaultScreenProps {
@@ -45,7 +56,12 @@ interface VaultScreenProps {
   logs: VaultLogEntry[];
   nowSec: number;
   sessionSheetCode?: string | null;
+  busy: boolean;
+  actionLock: ActionLock;
+  notice: ActionNoticeContent | null;
+  onNotice: (vaultAddress: string, notice: ActionNoticeContent | null) => void;
   onRefresh: () => Promise<void>;
+  onSheetCodeChange: (sheetCode: string) => void;
   onNavigate: (route: AppRoute) => void;
 }
 
@@ -55,7 +71,12 @@ export function VaultScreen({
   logs,
   nowSec,
   sessionSheetCode,
+  busy,
+  actionLock,
+  notice,
+  onNotice,
   onRefresh,
+  onSheetCodeChange,
   onNavigate,
 }: VaultScreenProps) {
   const { status } = snapshot;
@@ -82,10 +103,11 @@ export function VaultScreen({
   const [useCustomRecipient, setUseCustomRecipient] = useState(false);
   const [amountInput, setAmountInput] = useState("35.00");
 
-  const [sheetText, setSheetText] = useState(sessionSheetCode ?? "");
+  const [sheetText, setSheetText] = useState(() =>
+    sheetCodeForVault(sessionSheetCode, status.offlineKey.pubkeySha256Hex),
+  );
   const [showSendSheet, setShowSendSheet] = useState(false);
   const [sheetError, setSheetError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [sendFeedback, setSendFeedback] = useState<{
     kind: "posted" | "refused";
     text: string;
@@ -100,31 +122,47 @@ export function VaultScreen({
   } | null>(null);
 
   const [safetySheet, setSafetySheet] = useState<ActiveSheet>(null);
-  const [modalSheetText, setModalSheetText] = useState(sessionSheetCode ?? "");
+  const [modalSheetText, setModalSheetText] = useState(sheetText);
   const [showModalSheet, setShowModalSheet] = useState(false);
   const [modalLifeboatInput, setModalLifeboatInput] = useState("");
   const [modalResult, setModalResult] = useState<string | null>(null);
   const [freezeKeyChoice, setFreezeKeyChoice] = useState<"passkey" | "offline">("passkey");
   const [evacuateKeyChoice, setEvacuateKeyChoice] = useState<"passkey" | "offline">("passkey");
+  const [cancelKeyChoice, setCancelKeyChoice] = useState<"passkey" | "offline">("passkey");
   const [rotatedCandidate, setRotatedCandidate] = useState<DerivedPqKeypair | null>(null);
+  const [rotateConfirm, setRotateConfirm] = useState("");
+  const [rotationUnconfirmed, setRotationUnconfirmed] = useState(false);
+  const setNotice = (next: ActionNoticeContent | null) => onNotice(snapshot.vaultAddress, next);
 
+  // An action can outlive this screen. Its result then goes to the notice, which App keeps.
+  const mounted = useRef(true);
   useEffect(() => {
-    if (sessionSheetCode && !sheetText) {
-      setSheetText(sessionSheetCode);
-    }
-    if (sessionSheetCode && !modalSheetText) {
-      setModalSheetText(sessionSheetCode);
-    }
-  }, [sessionSheetCode, sheetText, modalSheetText]);
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const allowance = computeRollingAllowanceView(status, nowSec);
+  const limit = limitWording(status.policy.windowSecs);
 
   let amountStroops = 0n;
-  let amountValid = false;
+  let amountError: string | null = null;
   try {
     amountStroops = xlmToStroops(amountInput);
-    amountValid = amountStroops > 0n;
-  } catch {
-    amountValid = false;
+    if (amountStroops === 0n) amountError = "Enter an amount greater than zero.";
+  } catch (err) {
+    amountError = err instanceof Error ? err.message : String(err);
   }
+  const amountValid = amountError === null;
+  const overBalance =
+    canSign && actionIntent === "transfer" && amountValid && amountStroops > snapshot.balanceStroops;
+  const amountHint = overBalance
+    ? `This vault holds only ${formatXlmAmount(snapshot.balanceStroops)}.`
+    : amountInput.trim()
+      ? amountError
+      : null;
+  const amountText = amountValid ? ` ${formatXlmAmount(amountStroops)}` : "";
 
   const recipientAddress = useCustomRecipient
     ? customRecipient.trim()
@@ -156,97 +194,144 @@ export function VaultScreen({
 
   const handleSend = async (forcePasskeyOnly = false) => {
     if (!amountValid) return;
-    setBusy(true);
-    setSheetError(null);
-    setSendFeedback(null);
     try {
-      if (decision.keysNeeded === "both" && !forcePasskeyOnly) {
-        if (!parsedSendSheet) {
-          throw new Error("Enter your offline recovery sheet code to co-sign.");
+      await actionLock.run(async () => {
+        setSheetError(null);
+        setSendFeedback(null);
+        setNotice(null);
+        assertActiveVault(adapter, snapshot.vaultAddress);
+        const offlineSecret = sheetForSend(decision.keysNeeded, forcePasskeyOnly, parsedSendSheet);
+        if (decision.keysNeeded === "both" && !forcePasskeyOnly) {
+          if (!offlineSecret) {
+            throw new Error("Enter your offline recovery sheet code to co-sign.");
+          }
+          if (!sendSheetMatches) {
+            throw new Error("This recovery sheet does not match this vault's current offline key.");
+          }
         }
-        if (!sendSheetMatches) {
-          throw new Error("Entered offline key does not match this vault's fingerprint.");
+        const { logEntry, recordedProof } = await adapter.send({
+          action: actionIntent,
+          recipient: recipientAddress,
+          recipientLabel,
+          amountStroops,
+          forcePasskeyOnly,
+          offlineSecret,
+        });
+        const text = logEntry.outcome === "posted" ? logEntry.description : logEntry.detail;
+        if (mounted.current) {
+          setSendFeedback({
+            kind: logEntry.outcome,
+            text,
+            explorerUrl: isMock ? undefined : logEntry.explorerUrl,
+            ledger: isMock ? undefined : logEntry.ledger,
+            isSimulation: logEntry.outcome === "refused" && !logEntry.explorerUrl,
+            recordedProof: isMock ? undefined : recordedProof,
+          });
+        } else {
+          setNotice({ kind: logEntry.outcome, text, explorerUrl: logEntry.explorerUrl, ledger: logEntry.ledger });
         }
-      }
-      const res = await adapter.send({
-        action: actionIntent,
-        recipient: recipientAddress,
-        recipientLabel,
-        amountStroops,
-        forcePasskeyOnly,
-        offlineSecret: !forcePasskeyOnly && parsedSendSheet ? parsedSendSheet : undefined,
-      });
-      await onRefresh();
-      setSendFeedback({
-        kind: res.logEntry.outcome,
-        text:
-          res.logEntry.outcome === "posted"
-            ? res.logEntry.description
-            : res.logEntry.detail,
-        explorerUrl: isMock ? undefined : res.logEntry.explorerUrl,
-        ledger: isMock ? undefined : res.logEntry.ledger,
-        isSimulation: res.logEntry.outcome === "refused" && !res.logEntry.explorerUrl,
-        recordedProof: isMock ? undefined : res.recordedProof,
+        await onRefresh();
       });
     } catch (err) {
-      setSheetError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
+      const text = err instanceof Error ? err.message : String(err);
+      if (err instanceof TxOutcomeUnknownError) await showUnconfirmed(err);
+      else if (mounted.current) setSheetError(text);
+      else setNotice({ kind: "refused", text });
     }
   };
 
-  const handleVeto = async () => {
-    setBusy(true);
+  const showUnconfirmed = async (err: TxOutcomeUnknownError, advice?: string) => {
+    setSafetySheet(null);
+    setNotice({
+      kind: "unconfirmed",
+      text: advice ? `${err.message} ${advice}` : err.message,
+      explorerUrl: err.explorerUrl,
+    });
+    await onRefresh();
+  };
+
+  const runAction = async (
+    action: () => Promise<ActionReceiptResult>,
+    options: {
+      inSheet?: boolean;
+      onSettled?: () => void;
+      onUnconfirmed?: () => void;
+      unconfirmedAdvice?: string;
+    } = {},
+  ) => {
     try {
-      await adapter.vetoRecovery();
-      await onRefresh();
+      await actionLock.run(async () => {
+        setModalResult(null);
+        setSendFeedback(null);
+        setSheetError(null);
+        setNotice(null);
+        assertActiveVault(adapter, snapshot.vaultAddress);
+        const { logEntry } = await action();
+        options.onSettled?.();
+        if (options.inSheet) setSafetySheet(null);
+        setNotice({
+          kind: logEntry.outcome,
+          text:
+            logEntry.actionKind === "evacuate" || logEntry.actionKind === "recovery_finalize"
+              ? `${logEntry.description}. ${logEntry.detail}`
+              : logEntry.description,
+          explorerUrl: logEntry.explorerUrl,
+          ledger: logEntry.ledger,
+        });
+        await onRefresh();
+      });
     } catch (err) {
-      setSendFeedback({ kind: "refused", text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusy(false);
+      const text = err instanceof Error ? err.message : String(err);
+      if (err instanceof TxOutcomeUnknownError) {
+        options.onUnconfirmed?.();
+        await showUnconfirmed(err, options.unconfirmedAdvice);
+      } else if (options.inSheet && mounted.current) setModalResult(text);
+      else setNotice({ kind: "refused", text });
     }
   };
 
-  const handleFinalizeRecovery = async () => {
-    setBusy(true);
+  const handleVerifySheet = async () => {
     try {
-      await adapter.finalizeRecovery();
-      await onRefresh();
+      await actionLock.run(async () => {
+        setModalResult(null);
+        assertActiveVault(adapter, snapshot.vaultAddress);
+        const key = parseOfflineRecoveryInput(modalSheetText);
+        setModalResult((await adapter.verifyOfflineSheetOnChain(key)).summary);
+      });
     } catch (err) {
-      setSendFeedback({ kind: "refused", text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusy(false);
+      setModalResult(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleCancelLifeboatChange = async () => {
-    setBusy(true);
-    try {
-      await adapter.cancelLifeboatChange("passkey");
-      await onRefresh();
-    } catch (err) {
-      setSendFeedback({ kind: "refused", text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusy(false);
-    }
+  const openSafetySheet = (kind: NonNullable<ActiveSheet>["kind"]) => {
+    setModalResult(null);
+    setSafetySheet({ kind });
   };
 
-  const handleApplyLifeboatChange = async () => {
-    setBusy(true);
-    try {
-      await adapter.applyLifeboatChange();
-      await onRefresh();
-    } catch (err) {
-      setSendFeedback({ kind: "refused", text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
+  const rotateGroup4 = rotatedCandidate?.sheetCode?.split("-")[3] ?? "";
+  const rotateSheetSaved =
+    rotateGroup4 !== "" && normalizeSheetSymbols(rotateConfirm) === rotateGroup4;
 
-  const renderModalSheetInput = () => (
+  const otherSweepTokens = status.sweepTokens.filter((t) => t !== status.policy.spendToken).length;
+  const unnamedSweepTokens = Math.max(0, otherSweepTokens - snapshot.extraBalances.length);
+  const sweepNames = [
+    "all its XLM",
+    ...snapshot.extraBalances.map((t) => t.symbol),
+    ...(unnamedSweepTokens > 0
+      ? [`${unnamedSweepTokens} other registered token${unnamedSweepTokens === 1 ? "" : "s"}`]
+      : []),
+  ];
+  const sweepSummary =
+    sweepNames.length === 1
+      ? sweepNames[0]
+      : `${sweepNames.slice(0, -1).join(", ")} and ${sweepNames[sweepNames.length - 1]}`;
+
+  const renderModalSheetInput = (label = "Offline recovery sheet") => (
     <div>
       <div className="flex items-center justify-between gap-2 text-[13px]">
-        <label className="font-medium text-[var(--ink)]">Offline recovery sheet</label>
+        <label htmlFor="modal-sheet-input" className="font-medium text-[var(--ink)]">
+          {label}
+        </label>
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -267,6 +352,7 @@ export function VaultScreen({
         </div>
       </div>
       <input
+        id="modal-sheet-input"
         type={showModalSheet ? "text" : "password"}
         value={modalSheetText}
         onChange={(e) => setModalSheetText(e.target.value)}
@@ -286,6 +372,10 @@ export function VaultScreen({
       </p>
     </div>
   );
+
+  // No recorded transaction shows approve() refused while frozen.
+  const citedStep =
+    actionIntent === "approve" ? (status.frozen ? null : 7) : status.frozen ? 10 : 6;
 
   const recoveryCountdown = status.recovery
     ? Math.max(0, status.recovery.etaTimestamp - nowSec)
@@ -332,15 +422,33 @@ export function VaultScreen({
             </>
           ) : (
             <>
-              Shared Testnet vault, read-only here. Its balance and rules are read live from Soroban contract storage.{" "}
-              {routeLink("#/new", "Create your own vault")} to send, freeze, or recover.{" "}
-              <a
-                href="?preview=mock#/"
-                className="underline underline-offset-2 hover:text-[var(--ink)]"
-              >
-                Open interactive offline preview
-              </a>
-              .
+              <p className="max-w-[60ch] font-ledger-serif text-[18px] leading-snug text-[var(--ink)] sm:text-[20px]">
+                {PRODUCT_TAGLINE}
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
+                <a
+                  href="#/new"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onNavigate("#/new");
+                  }}
+                  className="px-3.5 py-1.5 font-semibold transition hover:opacity-95"
+                  style={{
+                    backgroundColor: "var(--navy)",
+                    color: "var(--navy-ink)",
+                    borderRadius: "var(--r-control)",
+                  }}
+                >
+                  Create your own vault
+                </a>
+                <a
+                  href="?preview=mock#/"
+                  className="font-medium text-[var(--ink)] underline underline-offset-2"
+                >
+                  Try the offline preview
+                </a>
+                <span>Below: a shared Testnet vault, read-only.</span>
+              </div>
             </>
           )}
         </div>
@@ -370,7 +478,7 @@ export function VaultScreen({
               <code className="font-ledger-mono">
                 {middleTruncate(status.recovery.newPasskeyPubkeyHex, 8, 6)}
               </code>
-              . Your active passkey can veto at any time before expiry.
+              . Your active passkey can veto until it is finalized.
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -378,7 +486,7 @@ export function VaultScreen({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void handleVeto()}
+                onClick={() => void runAction(() => adapter.vetoRecovery())}
                 className="px-3.5 py-1.5 text-[13px] font-semibold transition disabled:opacity-60"
                 style={{
                   backgroundColor: "var(--paper-raised)",
@@ -401,7 +509,7 @@ export function VaultScreen({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void handleFinalizeRecovery()}
+                onClick={() => void runAction(() => adapter.finalizeRecovery())}
                 className="px-3.5 py-1.5 text-[13px] font-semibold transition"
                 style={{
                   backgroundColor: "var(--navy)",
@@ -419,7 +527,7 @@ export function VaultScreen({
 
       {status.frozen && (
         <div
-          className="mb-5 flex flex-wrap items-center justify-between gap-4 px-5 py-3.5"
+          className="surface-navy mb-5 flex flex-wrap items-center justify-between gap-4 px-5 py-3.5"
           style={{
             backgroundColor: "var(--navy)",
             color: "var(--navy-ink)",
@@ -435,11 +543,11 @@ export function VaultScreen({
           {canSign && (
             <button
               type="button"
+              disabled={busy}
               onClick={() => {
-                setModalResult(null);
-                setSafetySheet({ kind: "unfreeze" });
+                openSafetySheet("unfreeze");
               }}
-              className="px-3.5 py-1.5 text-[13px] font-semibold"
+              className="px-3.5 py-1.5 text-[13px] font-semibold disabled:opacity-60"
               style={{
                 backgroundColor: "var(--paper-raised)",
                 borderRadius: "var(--r-control)",
@@ -466,17 +574,20 @@ export function VaultScreen({
             <code className="font-ledger-mono">
               {middleTruncate(status.lifeboat.pending.newLifeboat, 6, 6)}
             </code>{" "}
-            activates in{" "}
+            {lifeboatCountdown > 0 ? "can be applied in" : "is"}{" "}
             <strong className="tnum">
-              {lifeboatCountdown > 0 ? formatDurationShort(lifeboatCountdown) : "now"}
+              {lifeboatCountdown > 0 ? formatDurationShort(lifeboatCountdown) : "ready to apply"}
             </strong>
             . Either key can cancel.
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={busy || !canSign}
-              onClick={() => void handleCancelLifeboatChange()}
+              disabled={busy || readOnlyShowcase}
+              onClick={() => {
+                setCancelKeyChoice(canSign ? "passkey" : "offline");
+                openSafetySheet("cancel_lifeboat");
+              }}
               className="px-3 py-1 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
               style={{
                 border: "1px solid var(--rule-strong)",
@@ -489,7 +600,7 @@ export function VaultScreen({
             <button
               type="button"
               disabled={busy || lifeboatCountdown > 0}
-              onClick={() => void handleApplyLifeboatChange()}
+              onClick={() => void runAction(() => adapter.applyLifeboatChange())}
               className="px-3 py-1 text-[13px] font-medium"
               style={{
                 backgroundColor: lifeboatCountdown > 0 ? "var(--paper-sunk)" : "var(--navy)",
@@ -529,7 +640,7 @@ export function VaultScreen({
                 </h1>
                 {snapshot.extraBalances.map((tok) => (
                   <span key={tok.tokenId} className="tnum text-[15px] text-[var(--ink-2)]">
-                    + {formatXlmAmount(tok.balanceStroops, 2).replace(" XLM", ` ${tok.symbol}`)}
+                    + {formatXlm(tok.balanceStroops)} {tok.symbol}
                   </span>
                 ))}
               </div>
@@ -540,14 +651,14 @@ export function VaultScreen({
             <BulkheadGauge
               totalBalanceStroops={snapshot.balanceStroops}
               dailyLimitStroops={status.policy.dailyLimitStroops}
-              spentRollingStroops={status.allowance.spentRollingStroops}
-              remainingStroops={status.allowance.remainingAllowanceStroops}
+              windowSecs={status.policy.windowSecs}
+              remainingStroops={allowance.remainingStroops}
               previewSendStroops={amountValid ? amountStroops : 0n}
               isApproveIntent={actionIntent === "approve"}
               frozen={status.frozen}
             />
 
-            <RefillStrip status={status} nowSec={nowSec} />
+            <RefillStrip status={status} view={allowance} nowSec={nowSec} />
           </div>
 
           {sortedLogs.length > 0 && (
@@ -572,9 +683,11 @@ export function VaultScreen({
                     className="flex items-center justify-between gap-3 py-2"
                   >
                     <div className="flex min-w-0 items-baseline gap-2.5">
-                      <span className="shrink-0 font-ledger-mono text-[11px] text-[var(--ink-3)] tnum">
-                        {formatClockTime(entry.timestampSec)}
-                      </span>
+                      {!entry.timeUnknown && (
+                        <span className="shrink-0 font-ledger-mono text-[11px] text-[var(--ink-3)] tnum">
+                          {formatClockTime(entry.timestampSec)}
+                        </span>
+                      )}
                       <span className="truncate text-[var(--ink)]">{entry.description}</span>
                     </div>
                     <span
@@ -600,7 +713,7 @@ export function VaultScreen({
             className="hidden border-t pt-3 text-[12px] lg:block"
             style={{ borderColor: "var(--rule)", color: "var(--ink-2)" }}
           >
-            One key can freeze or evacuate. Two keys required above your daily passkey limit.
+            One key can freeze or evacuate. Two keys required above your {limit.name}.
           </p>
         </section>
 
@@ -670,7 +783,7 @@ export function VaultScreen({
                 {actionIntent === "approve" ? "Spender allowance cap" : "Amount"}
               </label>
               <div
-                className="mt-1.5 flex items-baseline justify-between px-3 py-2"
+                className="field-shell mt-1.5 flex items-baseline justify-between px-3 py-2"
                 style={{
                   backgroundColor: "var(--paper)",
                   border: "1px solid var(--rule-strong)",
@@ -680,6 +793,9 @@ export function VaultScreen({
                 <input
                   id="send-amount"
                   type="text"
+                  inputMode="decimal"
+                  aria-invalid={amountHint !== null}
+                  aria-describedby={amountHint ? "send-amount-hint" : undefined}
                   value={amountInput}
                   onChange={(e) => {
                     setAmountInput(e.target.value);
@@ -689,6 +805,11 @@ export function VaultScreen({
                 />
                 <span className="ml-2 text-[13px] font-medium text-[var(--ink-2)]">XLM</span>
               </div>
+              {amountHint && (
+                <p id="send-amount-hint" role="alert" className="mt-1 text-[12px] text-[var(--refused)]">
+                  {amountHint}
+                </p>
+              )}
             </div>
 
             {/* Policy verdict & required keys */}
@@ -786,7 +907,7 @@ export function VaultScreen({
                     {sheetText.trim()
                       ? sendSheetMatches
                         ? `Matches ML-DSA-${status.offlineKey.tier} seal`
-                        : "Does not match this vault's offline key"
+                        : "Does not match this vault's current offline key"
                       : "Checked in this browser. Never sent or stored."}
                   </span>
                 </div>
@@ -795,6 +916,7 @@ export function VaultScreen({
 
             {sheetError && (
               <div
+                role="alert"
                 className="flex items-start gap-2 p-2.5 text-[13px]"
                 style={{
                   backgroundColor: "var(--refused-soft)",
@@ -810,6 +932,7 @@ export function VaultScreen({
 
             {sendFeedback && (
               <div
+                role="status"
                 className="flex items-start justify-between gap-2 p-3 text-[13px]"
                 style={{
                   backgroundColor: "var(--paper)",
@@ -898,7 +1021,7 @@ export function VaultScreen({
             ) : (
               <button
                 type="button"
-                disabled={busy || !amountValid}
+                disabled={busy || !amountValid || overBalance}
                 onClick={() => void handleSend(false)}
                 className="w-full py-2.5 text-[14px] font-semibold transition hover:opacity-95 active:scale-[0.99] disabled:opacity-45"
                 style={{
@@ -910,10 +1033,10 @@ export function VaultScreen({
                 {busy
                   ? "Signing and verifying..."
                   : actionIntent === "approve"
-                    ? "Approve with passkey + offline key"
+                    ? `Approve${amountText} with passkey + offline key`
                     : decision.keysNeeded === "both"
-                      ? "Send with passkey + offline key"
-                      : "Send with passkey"}
+                      ? `Send${amountText} with passkey + offline key`
+                      : `Send${amountText} with passkey`}
               </button>
             )}
 
@@ -1009,7 +1132,7 @@ export function VaultScreen({
                     {isMock
                       ? "Try sending with the passkey only (simulated refusal)."
                       : !canSign
-                        ? "Try sending with the passkey only (policy check; cites recorded Step 6 proof)."
+                        ? `Try sending with the passkey only (policy check${citedStep ? `; cites recorded Step ${citedStep} proof` : ""}).`
                         : "Try sending with the passkey only (refused in Testnet RPC simulation)."}
                   </button>
                 )}
@@ -1032,7 +1155,7 @@ export function VaultScreen({
         )}
         {needsRecovery && (
           <p className="mt-2 text-[13px] text-[var(--ink-2)]">
-            Without a passkey in this browser, freeze and abandon ship work with the offline sheet alone. The other actions need both keys.
+            Without a passkey in this browser, you can still freeze, abandon ship, or cancel a lifeboat change with the offline sheet alone. The other actions need both keys.
           </p>
         )}
 
@@ -1050,10 +1173,9 @@ export function VaultScreen({
               {status.frozen ? (
                 <button
                   type="button"
-                  disabled={!canSign}
+                  disabled={busy || !canSign}
                   onClick={() => {
-                    setModalResult(null);
-                    setSafetySheet({ kind: "unfreeze" });
+                    openSafetySheet("unfreeze");
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
                   style={{
@@ -1070,9 +1192,8 @@ export function VaultScreen({
                   type="button"
                   disabled={busy || readOnlyShowcase}
                   onClick={() => {
-                    setModalResult(null);
                     setFreezeKeyChoice(canSign ? "passkey" : "offline");
-                    setSafetySheet({ kind: "freeze" });
+                    openSafetySheet("freeze");
                   }}
                   className="px-3 py-1.5 text-[13px] font-medium transition hover:bg-[var(--paper-raised)] disabled:cursor-not-allowed disabled:opacity-45"
                   style={{
@@ -1104,11 +1225,11 @@ export function VaultScreen({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => {
-                  setModalResult(null);
-                  setSafetySheet({ kind: "verify_sheet" });
+                  openSafetySheet("verify_sheet");
                 }}
-                className="px-3 py-1.5 text-[13px] font-medium transition hover:bg-[var(--paper-raised)]"
+                className="px-3 py-1.5 text-[13px] font-medium transition hover:bg-[var(--paper-raised)] disabled:cursor-not-allowed disabled:opacity-45"
                 style={{
                   border: "1px solid var(--rule-strong)",
                   borderRadius: "var(--r-control)",
@@ -1119,11 +1240,17 @@ export function VaultScreen({
               </button>
               <button
                 type="button"
-                disabled={!canSign}
+                disabled={busy || !canSign}
                 onClick={() => {
-                  setModalResult(null);
-                  setRotatedCandidate(generateRecoverySheetKey(status.offlineKey.tier));
-                  setSafetySheet({ kind: "rotate_offline" });
+                  // After an unconfirmed rotation the saved sheet may already be live, so offer that one again.
+                  const reuseCandidate =
+                    rotationUnconfirmed && rotatedCandidate?.sha256Hex !== status.offlineKey.pubkeySha256Hex;
+                  if (!reuseCandidate) {
+                    setRotatedCandidate(generateRecoverySheetKey(status.offlineKey.tier));
+                    setRotateConfirm("");
+                    setRotationUnconfirmed(false);
+                  }
+                  openSafetySheet("rotate_offline");
                 }}
                 className="px-3 py-1.5 text-[13px] font-medium transition hover:bg-[var(--paper-raised)] disabled:cursor-not-allowed disabled:opacity-45"
                 style={{
@@ -1149,7 +1276,7 @@ export function VaultScreen({
                   explorerUrl={
                     isMock
                       ? undefined
-                      : `https://stellar.expert/explorer/testnet/account/${status.lifeboat.address}`
+                      : `https://stellar.expert/explorer/testnet/${status.lifeboat.address.startsWith("C") ? "contract" : "account"}/${status.lifeboat.address}`
                   }
                 />
                 <span className="text-[13px] text-[var(--ink-2)]">
@@ -1160,11 +1287,10 @@ export function VaultScreen({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={!canSign}
+                disabled={busy || !canSign}
                 onClick={() => {
-                  setModalResult(null);
                   setModalLifeboatInput("");
-                  setSafetySheet({ kind: "propose_lifeboat" });
+                  openSafetySheet("propose_lifeboat");
                 }}
                 className="px-3 py-1.5 text-[13px] font-medium transition hover:bg-[var(--paper-raised)] disabled:cursor-not-allowed disabled:opacity-45"
                 style={{
@@ -1177,11 +1303,10 @@ export function VaultScreen({
               </button>
               <HoldButton
                 idleLabel="Hold 1.5s to abandon ship"
-                disabled={readOnlyShowcase}
+                disabled={busy || readOnlyShowcase}
                 onComplete={() => {
-                  setModalResult(null);
                   setEvacuateKeyChoice(canSign ? "passkey" : "offline");
-                  setSafetySheet({ kind: "abandon_ship" });
+                  openSafetySheet("abandon_ship");
                 }}
               />
             </div>
@@ -1218,13 +1343,15 @@ export function VaultScreen({
               >
                 <div className="flex min-w-0 flex-col gap-0.5">
                   <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
-                    <span className="font-ledger-mono text-[12px] text-[var(--ink-3)] tnum">
-                      {formatClockTime(entry.timestampSec)}
-                    </span>
+                    {!entry.timeUnknown && (
+                      <span className="font-ledger-mono text-[12px] text-[var(--ink-3)] tnum">
+                        {formatClockTime(entry.timestampSec)}
+                      </span>
+                    )}
                     <span className="font-medium text-[var(--ink)]">{entry.description}</span>
                   </div>
                   {entry.outcome === "refused" && (
-                    <span className="pl-0 text-[12px] text-[var(--refused)] sm:pl-14">
+                    <span className={`text-[12px] text-[var(--refused)] ${entry.timeUnknown ? "" : "sm:pl-14"}`}>
                       {entry.detail}
                     </span>
                   )}
@@ -1312,6 +1439,7 @@ export function VaultScreen({
       <SheetModal
         open={safetySheet?.kind === "freeze"}
         title="Freeze passkey spending"
+        busy={busy}
         onClose={() => setSafetySheet(null)}
       >
         <div className="space-y-4 text-[14px] text-[var(--ink-2)]">
@@ -1323,6 +1451,7 @@ export function VaultScreen({
               <button
                 key={choice}
                 type="button"
+                aria-pressed={freezeKeyChoice === choice}
                 disabled={choice === "passkey" && !canSign}
                 onClick={() => setFreezeKeyChoice(choice)}
                 className="flex-1 py-1.5 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
@@ -1338,12 +1467,13 @@ export function VaultScreen({
             ))}
           </div>
           {freezeKeyChoice === "offline" && renderModalSheetInput()}
-          {modalResult && <p className="text-[13px] text-[var(--refused)]">{modalResult}</p>}
+          {modalResult && <p role="alert" className="text-[13px] text-[var(--refused)]">{modalResult}</p>}
           <div className="flex justify-end gap-2">
             <button
               type="button"
+              disabled={busy}
               onClick={() => setSafetySheet(null)}
-              className="px-3.5 py-1.5 text-[13px]"
+              className="px-3.5 py-1.5 text-[13px] disabled:opacity-45"
               style={{ border: "1px solid var(--rule-strong)", borderRadius: "var(--r-control)" }}
             >
               Cancel
@@ -1351,21 +1481,16 @@ export function VaultScreen({
             <button
               type="button"
               disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                setModalResult(null);
-                try {
-                  const key =
-                    freezeKeyChoice === "offline" ? parseOfflineRecoveryInput(modalSheetText) : undefined;
-                  await adapter.freeze(freezeKeyChoice, key);
-                  await onRefresh();
-                  setSafetySheet(null);
-                } catch (err) {
-                  setModalResult(err instanceof Error ? err.message : String(err));
-                } finally {
-                  setBusy(false);
-                }
-              }}
+              onClick={() =>
+                void runAction(
+                  async () =>
+                    adapter.freeze(
+                      freezeKeyChoice,
+                      freezeKeyChoice === "offline" ? parseOfflineRecoveryInput(modalSheetText) : undefined,
+                    ),
+                  { inSheet: true },
+                )
+              }
               className="px-4 py-1.5 text-[13px] font-semibold"
               style={{
                 backgroundColor: "var(--navy)",
@@ -1382,17 +1507,19 @@ export function VaultScreen({
       <SheetModal
         open={safetySheet?.kind === "unfreeze"}
         title="Unfreeze passkey spending"
+        busy={busy}
         onClose={() => setSafetySheet(null)}
       >
         <div className="space-y-4 text-[14px] text-[var(--ink-2)]">
           <p>Unfreezing requires both your active passkey and your offline recovery sheet.</p>
           {renderModalSheetInput()}
-          {modalResult && <p className="text-[13px] text-[var(--refused)]">{modalResult}</p>}
+          {modalResult && <p role="alert" className="text-[13px] text-[var(--refused)]">{modalResult}</p>}
           <div className="flex justify-end gap-2">
             <button
               type="button"
+              disabled={busy}
               onClick={() => setSafetySheet(null)}
-              className="px-3.5 py-1.5 text-[13px]"
+              className="px-3.5 py-1.5 text-[13px] disabled:opacity-45"
               style={{ border: "1px solid var(--rule-strong)", borderRadius: "var(--r-control)" }}
             >
               Cancel
@@ -1400,20 +1527,11 @@ export function VaultScreen({
             <button
               type="button"
               disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                setModalResult(null);
-                try {
-                  const key = parseOfflineRecoveryInput(modalSheetText);
-                  await adapter.unfreeze(key);
-                  await onRefresh();
-                  setSafetySheet(null);
-                } catch (err) {
-                  setModalResult(err instanceof Error ? err.message : String(err));
-                } finally {
-                  setBusy(false);
-                }
-              }}
+              onClick={() =>
+                void runAction(async () => adapter.unfreeze(parseOfflineRecoveryInput(modalSheetText)), {
+                  inSheet: true,
+                })
+              }
               className="px-4 py-1.5 text-[13px] font-semibold"
               style={{
                 backgroundColor: "var(--seal)",
@@ -1421,7 +1539,7 @@ export function VaultScreen({
                 borderRadius: "var(--r-control)",
               }}
             >
-              Confirm unfreeze
+              {busy ? "Unfreezing..." : "Confirm unfreeze"}
             </button>
           </div>
         </div>
@@ -1430,6 +1548,7 @@ export function VaultScreen({
       <SheetModal
         open={safetySheet?.kind === "verify_sheet"}
         title="Check offline recovery sheet"
+        busy={busy}
         onClose={() => setSafetySheet(null)}
       >
         <div className="space-y-4 text-[14px] text-[var(--ink-2)]">
@@ -1440,6 +1559,7 @@ export function VaultScreen({
           {renderModalSheetInput()}
           {modalResult && (
             <div
+              role="status"
               className="p-3 text-[13px]"
               style={{
                 backgroundColor: "var(--paper)",
@@ -1453,8 +1573,9 @@ export function VaultScreen({
           <div className="flex justify-end gap-2">
             <button
               type="button"
+              disabled={busy}
               onClick={() => setSafetySheet(null)}
-              className="px-3.5 py-1.5 text-[13px]"
+              className="px-3.5 py-1.5 text-[13px] disabled:opacity-45"
               style={{ border: "1px solid var(--rule-strong)", borderRadius: "var(--r-control)" }}
             >
               Close
@@ -1462,18 +1583,7 @@ export function VaultScreen({
             <button
               type="button"
               disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  const key = parseOfflineRecoveryInput(modalSheetText);
-                  const res = await adapter.verifyOfflineSheetOnChain(key);
-                  setModalResult(res.summary);
-                } catch (err) {
-                  setModalResult(err instanceof Error ? err.message : String(err));
-                } finally {
-                  setBusy(false);
-                }
-              }}
+              onClick={() => void handleVerifySheet()}
               className="px-4 py-1.5 text-[13px] font-semibold"
               style={{
                 backgroundColor: "var(--navy)",
@@ -1481,7 +1591,7 @@ export function VaultScreen({
                 borderRadius: "var(--r-control)",
               }}
             >
-              Verify sheet
+              {busy ? "Checking..." : "Verify sheet"}
             </button>
           </div>
         </div>
@@ -1490,75 +1600,90 @@ export function VaultScreen({
       <SheetModal
         open={safetySheet?.kind === "rotate_offline"}
         title="Rotate offline ML-DSA key"
+        busy={busy}
         onClose={() => setSafetySheet(null)}
       >
         <div className="space-y-4 text-[14px] text-[var(--ink-2)]">
           <p>
-            Rotating your offline key clears any pending recovery and invalidates old backup sheets immediately.
+            The new sheet replaces the current one as soon as the rotation settles, and any pending recovery is cleared. Save the new sheet first: it cannot be shown again.
           </p>
+          {renderModalSheetInput("1. Current recovery sheet")}
           {rotatedCandidate && (
-            <div
-              className="p-3"
-              style={{
-                backgroundColor: "var(--paper)",
-                border: "1px solid var(--rule-strong)",
-              }}
-            >
-              <div className="text-[12px] text-[var(--ink-2)]">
-                New fingerprint:{" "}
-                <strong className="font-ledger-mono text-[var(--ink)]">
-                  {rotatedCandidate.fingerprint}
-                </strong>
-              </div>
-              <div className="slashed-zero mt-1 break-all font-ledger-mono text-[12px] text-[var(--ink)]">
-                {rotatedCandidate.sheetCode}
-              </div>
+            <div className="space-y-1.5">
+              <div className="text-[13px] font-medium text-[var(--ink)]">2. Save or print the new sheet</div>
+              <RecoverySheetCard
+                offlineKey={rotatedCandidate}
+                vaultAddress={snapshot.vaultAddress}
+                compact
+              />
             </div>
           )}
-          {modalResult && <p className="text-[13px] text-[var(--refused)]">{modalResult}</p>}
+          <div>
+            <label htmlFor="rotate-confirm-group-4" className="block text-[13px] font-medium text-[var(--ink)]">
+              3. Enter Group 4 from the new sheet you saved
+            </label>
+            <input
+              id="rotate-confirm-group-4"
+              type="text"
+              value={rotateConfirm}
+              onChange={(e) => setRotateConfirm(e.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+              autoCapitalize="off"
+              placeholder="7 characters from Group 4"
+              className="slashed-zero mt-1.5 w-full px-3 py-2 font-ledger-mono text-[13px] uppercase text-[var(--ink)]"
+              style={{
+                backgroundColor: "var(--paper)",
+                border: `1px solid ${rotateSheetSaved ? "var(--posted)" : "var(--rule-strong)"}`,
+                borderRadius: "var(--r-control)",
+              }}
+            />
+          </div>
+          {modalResult && (
+            <p role="alert" className="text-[13px] text-[var(--refused)]">
+              {modalResult}
+            </p>
+          )}
           <div className="flex justify-end gap-2">
             <button
               type="button"
+              disabled={busy}
               onClick={() => setSafetySheet(null)}
-              className="px-3.5 py-1.5 text-[13px]"
+              className="px-3.5 py-1.5 text-[13px] disabled:opacity-45"
               style={{ border: "1px solid var(--rule-strong)", borderRadius: "var(--r-control)" }}
             >
               Cancel
             </button>
             <button
               type="button"
-              disabled={busy || !rotatedCandidate}
-              onClick={async () => {
+              disabled={busy || !rotateSheetSaved || !modalSheetText.trim()}
+              onClick={() => {
                 if (!rotatedCandidate) return;
-                setBusy(true);
-                try {
-                  let currentKey: DerivedPqKeypair | undefined = parsedSendSheet ?? undefined;
-                  if (!currentKey && modalSheetText.trim()) {
-                    try {
-                      currentKey = parseOfflineRecoveryInput(modalSheetText);
-                    } catch {
-                      currentKey = undefined;
-                    }
-                  }
-                  await adapter.rotateOfflineKey(rotatedCandidate, currentKey);
-                  setSheetText(rotatedCandidate.sheetCode ?? "");
-                  setModalSheetText(rotatedCandidate.sheetCode ?? "");
-                  await onRefresh();
-                  setSafetySheet(null);
-                } catch (err) {
-                  setModalResult(err instanceof Error ? err.message : String(err));
-                } finally {
-                  setBusy(false);
-                }
+                const nextCode = rotatedCandidate.sheetCode ?? "";
+                void runAction(
+                  async () =>
+                    adapter.rotateOfflineKey(rotatedCandidate, parseOfflineRecoveryInput(modalSheetText)),
+                  {
+                    inSheet: true,
+                    unconfirmedAdvice: "Keep both recovery sheets until Check sheet shows which one this vault accepts.",
+                    onUnconfirmed: () => setRotationUnconfirmed(true),
+                    onSettled: () => {
+                      setRotationUnconfirmed(false);
+                      onSheetCodeChange(nextCode);
+                      setSheetText(nextCode);
+                      setModalSheetText(nextCode);
+                    },
+                  },
+                );
               }}
-              className="px-4 py-1.5 text-[13px] font-semibold"
+              className="px-4 py-1.5 text-[13px] font-semibold disabled:cursor-not-allowed disabled:opacity-45"
               style={{
                 backgroundColor: "var(--seal)",
                 color: "var(--ink)",
                 borderRadius: "var(--r-control)",
               }}
             >
-              Rotate key
+              {busy ? "Rotating..." : "Rotate key"}
             </button>
           </div>
         </div>
@@ -1567,6 +1692,7 @@ export function VaultScreen({
       <SheetModal
         open={safetySheet?.kind === "propose_lifeboat"}
         title="Propose new lifeboat address"
+        busy={busy}
         onClose={() => setSafetySheet(null)}
       >
         <div className="space-y-4 text-[14px] text-[var(--ink-2)]">
@@ -1574,10 +1700,11 @@ export function VaultScreen({
             Requires both keys and waits {formatDurationShort(status.policy.lifeboatDelaySecs)}. Either key can cancel during the delay.
           </p>
           <div>
-            <label className="block text-[13px] font-medium text-[var(--ink)]">
+            <label htmlFor="new-lifeboat-address" className="block text-[13px] font-medium text-[var(--ink)]">
               New lifeboat address
             </label>
             <input
+              id="new-lifeboat-address"
               type="text"
               value={modalLifeboatInput}
               onChange={(e) => setModalLifeboatInput(e.target.value)}
@@ -1591,12 +1718,13 @@ export function VaultScreen({
             />
           </div>
           {renderModalSheetInput()}
-          {modalResult && <p className="text-[13px] text-[var(--refused)]">{modalResult}</p>}
+          {modalResult && <p role="alert" className="text-[13px] text-[var(--refused)]">{modalResult}</p>}
           <div className="flex justify-end gap-2">
             <button
               type="button"
+              disabled={busy}
               onClick={() => setSafetySheet(null)}
-              className="px-3.5 py-1.5 text-[13px]"
+              className="px-3.5 py-1.5 text-[13px] disabled:opacity-45"
               style={{ border: "1px solid var(--rule-strong)", borderRadius: "var(--r-control)" }}
             >
               Cancel
@@ -1604,20 +1732,13 @@ export function VaultScreen({
             <button
               type="button"
               disabled={busy || !modalLifeboatInput.trim()}
-              onClick={async () => {
-                setBusy(true);
-                setModalResult(null);
-                try {
-                  const key = parseOfflineRecoveryInput(modalSheetText);
-                  await adapter.proposeLifeboat(modalLifeboatInput.trim(), key);
-                  await onRefresh();
-                  setSafetySheet(null);
-                } catch (err) {
-                  setModalResult(err instanceof Error ? err.message : String(err));
-                } finally {
-                  setBusy(false);
-                }
-              }}
+              onClick={() =>
+                void runAction(
+                  async () =>
+                    adapter.proposeLifeboat(modalLifeboatInput.trim(), parseOfflineRecoveryInput(modalSheetText)),
+                  { inSheet: true },
+                )
+              }
               className="px-4 py-1.5 text-[13px] font-semibold"
               style={{
                 backgroundColor: "var(--seal)",
@@ -1625,7 +1746,73 @@ export function VaultScreen({
                 borderRadius: "var(--r-control)",
               }}
             >
-              Start timelock
+              {busy ? "Submitting..." : "Start timelock"}
+            </button>
+          </div>
+        </div>
+      </SheetModal>
+
+      <SheetModal
+        open={safetySheet?.kind === "cancel_lifeboat"}
+        title="Cancel the lifeboat change"
+        busy={busy}
+        onClose={() => setSafetySheet(null)}
+      >
+        <div className="space-y-4 text-[14px] text-[var(--ink-2)]">
+          <p>Either key can cancel on its own. The vault keeps its current lifeboat address.</p>
+          <div className="flex gap-2">
+            {(["passkey", "offline"] as const).map((choice) => (
+              <button
+                key={choice}
+                type="button"
+                aria-pressed={cancelKeyChoice === choice}
+                disabled={choice === "passkey" && !canSign}
+                onClick={() => setCancelKeyChoice(choice)}
+                className="flex-1 py-1.5 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                style={{
+                  backgroundColor: cancelKeyChoice === choice ? "var(--navy)" : "var(--paper)",
+                  color: cancelKeyChoice === choice ? "var(--navy-ink)" : "var(--ink)",
+                  border: "1px solid var(--rule-strong)",
+                  borderRadius: "var(--r-control)",
+                }}
+              >
+                {choice === "passkey" ? "This browser's passkey" : "Offline recovery sheet"}
+              </button>
+            ))}
+          </div>
+          {cancelKeyChoice === "offline" && renderModalSheetInput()}
+          {modalResult && <p role="alert" className="text-[13px] text-[var(--refused)]">{modalResult}</p>}
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setSafetySheet(null)}
+              className="px-3.5 py-1.5 text-[13px] disabled:opacity-45"
+              style={{ border: "1px solid var(--rule-strong)", borderRadius: "var(--r-control)" }}
+            >
+              Close
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void runAction(
+                  async () =>
+                    adapter.cancelLifeboatChange(
+                      cancelKeyChoice,
+                      cancelKeyChoice === "offline" ? parseOfflineRecoveryInput(modalSheetText) : undefined,
+                    ),
+                  { inSheet: true },
+                )
+              }
+              className="px-4 py-1.5 text-[13px] font-semibold"
+              style={{
+                backgroundColor: "var(--navy)",
+                color: "var(--navy-ink)",
+                borderRadius: "var(--r-control)",
+              }}
+            >
+              {busy ? "Cancelling..." : "Cancel the change"}
             </button>
           </div>
         </div>
@@ -1634,11 +1821,12 @@ export function VaultScreen({
       <SheetModal
         open={safetySheet?.kind === "abandon_ship"}
         title="Abandon ship: evacuate all funds"
+        busy={busy}
         onClose={() => setSafetySheet(null)}
       >
         <div className="space-y-4 text-[14px] text-[var(--ink-2)]">
           <p>
-            Freezes the vault and sweeps all {status.sweepTokens.length} registered token balances directly to your pre-committed lifeboat address:
+            Freezes <strong className="font-semibold text-[var(--ink)]">{snapshot.label}</strong> ({middleTruncate(snapshot.vaultAddress, 6, 6)}), then sends {sweepSummary} to your pre-committed lifeboat address. A token whose transfer fails is skipped and stays in the vault.
           </p>
           <div
             className="break-all p-3 font-ledger-mono text-[14px] font-medium text-[var(--ink)]"
@@ -1655,6 +1843,7 @@ export function VaultScreen({
               <button
                 key={choice}
                 type="button"
+                aria-pressed={evacuateKeyChoice === choice}
                 disabled={choice === "passkey" && !canSign}
                 onClick={() => setEvacuateKeyChoice(choice)}
                 className="flex-1 py-1.5 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
@@ -1672,13 +1861,14 @@ export function VaultScreen({
           </div>
 
           {evacuateKeyChoice === "offline" && renderModalSheetInput()}
-          {modalResult && <p className="text-[13px] text-[var(--refused)]">{modalResult}</p>}
+          {modalResult && <p role="alert" className="text-[13px] text-[var(--refused)]">{modalResult}</p>}
 
           <div className="flex justify-end gap-2">
             <button
               type="button"
+              disabled={busy}
               onClick={() => setSafetySheet(null)}
-              className="px-3.5 py-1.5 text-[13px]"
+              className="px-3.5 py-1.5 text-[13px] disabled:opacity-45"
               style={{ border: "1px solid var(--rule-strong)", borderRadius: "var(--r-control)" }}
             >
               Cancel
@@ -1686,23 +1876,16 @@ export function VaultScreen({
             <button
               type="button"
               disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                setModalResult(null);
-                try {
-                  const key =
-                    evacuateKeyChoice === "offline"
-                      ? parseOfflineRecoveryInput(modalSheetText)
-                      : undefined;
-                  await adapter.evacuate(evacuateKeyChoice, key);
-                  await onRefresh();
-                  setSafetySheet(null);
-                } catch (err) {
-                  setModalResult(err instanceof Error ? err.message : String(err));
-                } finally {
-                  setBusy(false);
-                }
-              }}
+              onClick={() =>
+                void runAction(
+                  async () =>
+                    adapter.evacuate(
+                      evacuateKeyChoice,
+                      evacuateKeyChoice === "offline" ? parseOfflineRecoveryInput(modalSheetText) : undefined,
+                    ),
+                  { inSheet: true },
+                )
+              }
               className="px-4 py-1.5 text-[13px] font-semibold"
               style={{
                 backgroundColor: "var(--refused)",
@@ -1715,6 +1898,8 @@ export function VaultScreen({
           </div>
         </div>
       </SheetModal>
+
+      <ActionNotice notice={notice} isMock={isMock} onDismiss={() => setNotice(null)} />
     </div>
   );
 }

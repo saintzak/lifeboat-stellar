@@ -12,10 +12,13 @@ import {
   TransactionBuilder,
   xdr,
 } from "@stellar/stellar-sdk";
+import { ledgerClockOffset } from "../../domain/allowance.ts";
 import { POLICY_ERRORS } from "../../domain/policy.ts";
+import { TxOutcomeUnknownError } from "../../domain/txOutcome.ts";
 import type { VaultStatusV2 } from "../../domain/types.ts";
 import { signWithPqKey, type PqTier } from "../crypto/pq.ts";
 import {
+  bytesToHex,
   hexToBytes,
   signChallengeWithPasskey,
   type PasskeyIdentity,
@@ -36,6 +39,33 @@ export const READONLY_SOURCE_G = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 export const LIFEBOAT_ERROR_MAP: Record<number, { name: string; summary: string }> = Object.fromEntries(
   POLICY_ERRORS.map((entry) => [entry.code, { name: entry.name, summary: entry.summary }]),
 );
+
+/** Codes of the built-in Stellar asset contract, from soroban-env-host `contract_error.rs`. */
+const TOKEN_ERROR_MAP: Record<number, { name: string; summary: string }> = {
+  2: { name: "OperationNotSupported", summary: "This token does not support the operation." },
+  4: { name: "Unauthorized", summary: "The token contract did not authorize this call." },
+  6: { name: "AccountMissing", summary: "The recipient account does not exist on Testnet." },
+  8: { name: "NegativeAmount", summary: "The amount must not be negative." },
+  9: { name: "InsufficientAllowance", summary: "The spender allowance is too small or has expired." },
+  10: { name: "InsufficientBalance", summary: "The sending balance is too low for this amount." },
+  11: { name: "BalanceDeauthorized", summary: "The token issuer has blocked one of these balances." },
+  12: { name: "Overflow", summary: "The amount is too large for this token." },
+  13: { name: "TrustlineMissing", summary: "The recipient account has not added this token." },
+  14: {
+    name: "InsufficientAccountReserve",
+    summary: "The account would fall below its minimum reserve. A new account needs at least 1 XLM.",
+  },
+  15: { name: "TooManySubentries", summary: "The recipient account cannot hold more entries." },
+};
+
+/** Which contract raised a numbered error. Lifeboat and token contracts reuse the same numbers. */
+export type ContractErrorSource = "lifeboat" | "token" | "unknown";
+
+const ERROR_MAPS: Record<ContractErrorSource, Record<number, { name: string; summary: string }>> = {
+  lifeboat: LIFEBOAT_ERROR_MAP,
+  token: TOKEN_ERROR_MAP,
+  unknown: {},
+};
 
 export function extractContractErrorCode(events: unknown): number | null {
   const seen = new Set<object>();
@@ -69,24 +99,28 @@ export class SorobanPolicyError extends Error {
   readonly code: number | null;
   readonly errorName: string;
   readonly rawError: string;
+  readonly source: ContractErrorSource;
+  /** Plain-language reason, or null when the code is not a known one. */
+  readonly summary: string | null;
 
-  constructor(rawError: string, events?: unknown, mapLifeboatErrors = false) {
+  constructor(rawError: string, events?: unknown, source: ContractErrorSource = "unknown") {
     const match = rawError.match(/Error\(Contract,\s*#(\d+)\)/);
     const code = match ? Number.parseInt(match[1], 10) : extractContractErrorCode(events);
-    const mapped = mapLifeboatErrors && code ? LIFEBOAT_ERROR_MAP[code] : undefined;
+    const mapped = code ? ERROR_MAPS[source][code] : undefined;
     const errorName = mapped?.name ?? (code ? `ContractError#${code}` : "SimulationRejected");
-    const msg = mapped ? `#${code} ${mapped.name}: ${mapped.summary}` : rawError;
-    super(msg);
+    const prefix = source === "token" ? "Token contract error " : "";
+    super(mapped ? `${prefix}#${code} ${mapped.name}: ${mapped.summary}` : rawError);
     this.code = code;
     this.errorName = errorName;
     this.rawError = rawError;
+    this.source = source;
+    this.summary = mapped?.summary ?? null;
   }
 }
 
 export interface TxReceipt {
   hash: string;
   ledger: number;
-  feeChargedStroops: string;
   explorerUrl: string;
   cpuInstructions?: number;
   txMemoryBytes?: number;
@@ -160,7 +194,7 @@ export async function ensureFundedTestnetKeypair(
       });
       if (!res.ok) {
         const txt = await res.text();
-        if (!txt.includes("createAccountAlreadyExist")) {
+        if (!/createAccountAlreadyExist|already funded to starting balance/i.test(txt)) {
           throw new Error(`Friendbot funding failed (${res.status}): ${txt}`);
         }
       }
@@ -209,33 +243,88 @@ function buildContractCallTx(params: {
         auth: [],
       }),
     )
-    .setTimeout(60)
+    .setTimeout(TX_VALID_SECS)
     .build();
 }
 
-async function pollTransaction(server: rpc.Server, hash: string): Promise<TxReceipt> {
-  for (let i = 0; i < 40; i++) {
-    const res = await withRpcRetry(() => server.getTransaction(hash));
-    if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) {
+const CONFIRM_DEADLINE_MS = 120_000;
+const TX_VALID_SECS = 60;
+
+async function readLedgerClock(server: rpc.Server): Promise<{ sequence: number; clockOffsetSec: number }> {
+  const latest = await withRpcRetry(() => server.getLatestLedger());
+  return {
+    sequence: latest.sequence,
+    clockOffsetSec: ledgerClockOffset(Number(latest.closeTime), Math.floor(Date.now() / 1000)),
+  };
+}
+
+/** Testnet judges expiry by its own clock, so a wrong device clock must not decide it. */
+function expiresSoon(clockOffsetSec: number): { minTime: number; maxTime: number } {
+  return { minTime: 0, maxTime: Math.floor(Date.now() / 1000) + clockOffsetSec + TX_VALID_SECS };
+}
+
+function describeRejection(errorResult: xdr.TransactionResult | undefined): string {
+  const code = errorResult?.result.type;
+  if (code === "txTooLate") {
+    return "The transaction expired before Testnet accepted it. Nothing was changed, so you can try again.";
+  }
+  if (code === "txBadSeq") {
+    return "Another transaction from this browser's fee account went first. Nothing was changed, so you can try again.";
+  }
+  return `Testnet rejected the transaction: ${JSON.stringify(errorResult)}`;
+}
+
+/**
+ * Sends a signed transaction and follows it by hash until the ledger settles the question.
+ * A lost response is never reported as a failure: it either resolves or throws TxOutcomeUnknownError.
+ */
+export async function submitAndConfirm(
+  server: Pick<rpc.Server, "sendTransaction" | "getTransaction">,
+  tx: ReturnType<typeof buildContractCallTx>,
+): Promise<TxReceipt> {
+  const hash = bytesToHex(tx.hash());
+  let attempts = 0;
+  let sent: rpc.Api.SendTransactionResponse | null = null;
+  try {
+    sent = await withRpcRetry(() => {
+      attempts++;
+      return server.sendTransaction(tx);
+    });
+  } catch {
+    // The request may have reached the network before the response was lost.
+  }
+  // On a repeat attempt an error can mean the first copy already settled, so look it up instead.
+  if (sent?.status === "ERROR" && attempts === 1) {
+    throw new Error(describeRejection(sent.errorResult));
+  }
+
+  const validUntilSec = Number(tx.timeBounds?.maxTime ?? 0);
+  const deadline = Date.now() + CONFIRM_DEADLINE_MS;
+  while (Date.now() < deadline) {
+    const res = await withTimeout(server.getTransaction(hash), 15_000, "Transaction lookup").catch(() => null);
+    if (res?.status === rpc.Api.GetTransactionStatus.SUCCESS) {
       return {
         hash,
         ledger: res.ledger,
-        feeChargedStroops: String(res.resultMetaXdr ? "confirmed" : "0"),
         explorerUrl: `https://stellar.expert/explorer/testnet/tx/${hash}`,
         returnValue: res.returnValue ? scValToNative(res.returnValue) : undefined,
       };
     }
-    if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
-      throw new Error(`Transaction ${hash} failed on-chain`);
+    if (res?.status === rpc.Api.GetTransactionStatus.FAILED) {
+      throw new Error(`Transaction ${hash} failed on-chain. Nothing was changed.`);
+    }
+    if (res && validUntilSec > 0 && Number(res.latestLedgerCloseTime) > validUntilSec) {
+      throw new Error("Testnet did not include the transaction before it expired. Nothing was changed, so you can try again.");
     }
     await new Promise((r) => setTimeout(r, 1200));
   }
-  throw new Error(`Timed out waiting for transaction ${hash}`);
+  throw new TxOutcomeUnknownError(hash);
 }
 
 async function simulateWithAutoRestore(params: {
   server: rpc.Server;
   feePayer?: Keypair;
+  errorSource?: ContractErrorSource;
   buildTx: (account: Account) => ReturnType<typeof buildContractCallTx>;
 }): Promise<{
   sim: rpc.Api.SimulateTransactionSuccessResponse;
@@ -253,19 +342,21 @@ async function simulateWithAutoRestore(params: {
     params.feePayer &&
     rpc.Api.isSimulationRestore(sim)
   ) {
+    const { clockOffsetSec } = await readLedgerClock(params.server);
     const restoreOp = Operation.restoreFootprint({});
     const restoreTx = new TransactionBuilder(account, {
       fee: sim.restorePreamble.minResourceFee,
       networkPassphrase: Networks.TESTNET,
+      timebounds: expiresSoon(clockOffsetSec),
     })
       .addOperation(restoreOp)
       .setSorobanData(sim.restorePreamble.transactionData.build())
-      .setTimeout(60)
       .build();
     restoreTx.sign(params.feePayer);
-    const restoreSent = await params.server.sendTransaction(restoreTx);
-    if (restoreSent.status !== "ERROR") {
-      await pollTransaction(params.server, restoreSent.hash);
+    try {
+      await submitAndConfirm(params.server, restoreTx);
+    } catch {
+      throw new Error("Could not restore this vault's archived data on Testnet. Your action was not submitted, so you can try again.");
     }
     account = await withRpcRetry(() => params.server.getAccount(sourceKey));
     tx = params.buildTx(account);
@@ -274,7 +365,7 @@ async function simulateWithAutoRestore(params: {
 
   if (!rpc.Api.isSimulationSuccess(sim)) {
     const errText = "error" in sim ? String(sim.error) : "Simulation failed";
-    throw new SorobanPolicyError(errText, "events" in sim ? sim.events : undefined, Boolean(params.feePayer));
+    throw new SorobanPolicyError(errText, "events" in sim ? sim.events : undefined, params.errorSource);
   }
   return { sim, tx };
 }
@@ -404,29 +495,33 @@ export async function submitStandardInvocation(params: {
   args: xdr.ScVal[];
 }): Promise<TxReceipt> {
   const server = params.server ?? createRpcServer();
-  const { sim, tx } = await simulateWithAutoRestore({
-    server,
-    feePayer: params.feePayer,
-    buildTx: (account) =>
-      buildContractCallTx({
-        sourceAccount: account,
-        contractId: params.contractId,
-        method: params.method,
-        args: params.args,
-        fee: "100000",
-      }),
-  });
+  const [{ sim, tx }, { clockOffsetSec }] = await Promise.all([
+    simulateWithAutoRestore({
+      server,
+      feePayer: params.feePayer,
+      errorSource: params.contractId === nativeXlmSacId() ? "token" : "lifeboat",
+      buildTx: (account) =>
+        buildContractCallTx({
+          sourceAccount: account,
+          contractId: params.contractId,
+          method: params.method,
+          args: params.args,
+          fee: "100000",
+        }),
+    }),
+    readLedgerClock(server),
+  ]);
   const resources = extractSimResources(sim);
-  const built = rpc.assembleTransaction(tx, sim).build();
+  const timedTx = TransactionBuilder.cloneFrom(tx, {
+    fee: "100000",
+    networkPassphrase: Networks.TESTNET,
+    timebounds: expiresSoon(clockOffsetSec),
+  }).build();
+  const built = rpc.assembleTransaction(timedTx, sim).build();
   built.sign(params.feePayer);
-  const sent = await withRpcRetry(() => server.sendTransaction(built));
-  if (sent.status === "ERROR") {
-    throw new Error(`Send transaction error: ${JSON.stringify(sent.errorResult)}`);
-  }
-  const receipt = await pollTransaction(server, sent.hash);
+  const receipt = await submitAndConfirm(server, built);
   return {
     ...receipt,
-    feeChargedStroops: sim.minResourceFee,
     ...resources,
   };
 }
@@ -449,10 +544,12 @@ export async function invokeWithLifeboatAuth(params: {
   simulateOnly?: boolean;
 }): Promise<TxReceipt> {
   const server = params.server ?? createRpcServer();
-  const [pass1, latestLedger] = await Promise.all([
+  const [pass1, ledgerClock] = await Promise.all([
     simulateWithAutoRestore({
       server,
       feePayer: params.feePayer,
+      // This pass runs before any signature is checked, so a token call can only fail in the token.
+      errorSource: params.contractId === params.authConfig.vaultAddress ? "lifeboat" : "token",
       buildTx: (account) =>
         buildContractCallTx({
           sourceAccount: account,
@@ -462,12 +559,12 @@ export async function invokeWithLifeboatAuth(params: {
           fee: "100000",
         }),
     }),
-    withRpcRetry(() => server.getLatestLedger()),
+    readLedgerClock(server),
   ]);
 
   const unsignedTx = pass1.tx;
   const sim1 = pass1.sim;
-  const validUntilLedgerSeq = latestLedger.sequence + 100;
+  const validUntilLedgerSeq = ledgerClock.sequence + 100;
   const rawAuthEntries = sim1.result?.auth ?? [];
   const signedAuthEntries: xdr.SorobanAuthorizationEntry[] = [];
 
@@ -528,9 +625,11 @@ export async function invokeWithLifeboatAuth(params: {
   }
 
   const invokeOp = unsignedTx.operations[0] as Operation.InvokeHostFunction;
+  // A copy keeps the original expiry, which a slow passkey prompt can use up.
   const signedAuthTx = TransactionBuilder.cloneFrom(unsignedTx, {
     fee: "100000",
     networkPassphrase: Networks.TESTNET,
+    timebounds: expiresSoon(ledgerClock.clockOffsetSec),
   })
     .clearOperations()
     .addOperation(
@@ -545,7 +644,10 @@ export async function invokeWithLifeboatAuth(params: {
   const sim2 = await withRpcRetry(() => server.simulateTransaction(signedAuthTx));
   if (!rpc.Api.isSimulationSuccess(sim2)) {
     const errText = "error" in sim2 ? String(sim2.error) : "Pass-2 __check_auth simulation failed";
-    throw new SorobanPolicyError(errText, "events" in sim2 ? sim2.events : undefined, true);
+    // A rejected signature surfaces as an Auth error. A Contract error at the top comes from the called contract.
+    const calledToken = params.contractId !== params.authConfig.vaultAddress;
+    const source = calledToken && /^HostError: Error\(Contract,/.test(errText) ? "token" : "lifeboat";
+    throw new SorobanPolicyError(errText, "events" in sim2 ? sim2.events : undefined, source);
   }
   const resources = extractSimResources(sim2);
 
@@ -553,7 +655,6 @@ export async function invokeWithLifeboatAuth(params: {
     return {
       hash: "simulated-only",
       ledger: sim2.latestLedger,
-      feeChargedStroops: sim2.minResourceFee,
       explorerUrl: "",
       ...resources,
       returnValue: sim2.result?.retval ? scValToNative(sim2.result.retval) : undefined,
@@ -563,14 +664,9 @@ export async function invokeWithLifeboatAuth(params: {
   const finalTx = rpc.assembleTransaction(signedAuthTx, sim2).build();
   finalTx.sign(params.feePayer);
 
-  const sent = await withRpcRetry(() => server.sendTransaction(finalTx));
-  if (sent.status === "ERROR") {
-    throw new Error(`Send transaction failed: ${JSON.stringify(sent.errorResult)}`);
-  }
-  const receipt = await pollTransaction(server, sent.hash);
+  const receipt = await submitAndConfirm(server, finalTx);
   return {
     ...receipt,
-    feeChargedStroops: sim2.minResourceFee,
     ...resources,
   };
 }

@@ -1,24 +1,30 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { ALLOWANCE_BUCKETS, computeRollingAllowanceView } from "../domain/allowance.ts";
 import { formatXlmAmount, middleTruncate } from "../domain/format.ts";
 import type {
   PasskeyIdentity,
-  PqTier,
   ProbeResult,
   VaultLogEntry,
   VaultSnapshot,
   VaultStatusV2,
 } from "../domain/types.ts";
+import { assertStellarAddress } from "../domain/vaultAddress.ts";
 import {
   derivePqFromSeed,
-  generateRecoverySheetKey,
+  signPayloadV2WithPq,
+  verifyPayloadV2WithPq,
   type DerivedPqKeypair,
 } from "../keys/recoverySheet.ts";
 import { createVirtualPasskey } from "../lib/crypto/webauthn.ts";
-import type {
-  ActionReceiptResult,
-  DeployVaultRequest,
-  SendTxRequest,
-  VaultAdapter,
+import {
+  assertSendable,
+  parseDeployAmounts,
+  type ActionReceiptResult,
+  type DeployStage,
+  type DeployVaultRequest,
+  type SendTxRequest,
+  type VaultAdapter,
 } from "./VaultAdapter.ts";
 
 const DEFAULT_RECIPIENT = "GCSQ4XEHFUI72RHSRIK3TMRJSB3LJNC2S24EFSDORKJHFCKK7ARGMJ5E";
@@ -29,6 +35,24 @@ const DEMO_PASSKEY = createVirtualPasskey("Preview iPhone Passkey");
 
 export const MOCK_DEMO_SHEET_CODE = DEMO_OFFLINE_KEY.sheetCode!;
 export const PUBLIC_PREVIEW_PQ_SHA256 = DEMO_OFFLINE_KEY.sha256Hex;
+
+const PREVIEW_STAGE_MS = 350;
+
+/** Signs and verifies in this browser with the same ML-DSA-65 code the live adapter uses. */
+export function runLocalMldsaProbe(alterSignature: (sig: Uint8Array) => void = () => {}): ProbeResult {
+  const challenge = sha256(new TextEncoder().encode("lifeboat:inspector:challenge:v2"));
+  const signature = Uint8Array.from(signPayloadV2WithPq(challenge, DEMO_OFFLINE_KEY.secretKey, 65));
+  alterSignature(signature);
+  const passed = verifyPayloadV2WithPq(signature, challenge, DEMO_OFFLINE_KEY.publicKey, 65);
+  return {
+    id: "sim-probe-verifier",
+    label: "ML-DSA-65 sheet verify check",
+    expectedOutcome: "true (FIPS 204 valid)",
+    actualOutcome: `${passed} (verified in this browser)`,
+    passed,
+    detail: `${signature.length.toLocaleString("en-US")}-byte ML-DSA-65 signature checked by @noble/post-quantum`,
+  };
+}
 
 interface MockVaultRecord {
   snapshot: VaultSnapshot;
@@ -135,6 +159,7 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
       label: "Operating vault (preview)",
       isDemo: true,
       latestLedger: previewSeq,
+      clockOffsetSec: 0,
       balanceStroops: 2_455_0000000n,
       extraBalances: [
         { tokenId: "preview-eurc", symbol: "EURC", balanceStroops: 420_0000000n },
@@ -205,6 +230,7 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
       label: "Recovery drill (preview)",
       isDemo: true,
       latestLedger: previewSeq,
+      clockOffsetSec: 0,
       balanceStroops: 1_800_0000000n,
       extraBalances: [],
       status: makeOperatingStatus(true, true),
@@ -307,12 +333,29 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
       );
     },
     async deployVault(req: DeployVaultRequest) {
+      const { dailyLimitStroops, seedStroops } = parseDeployAmounts(req);
+      const requestedLifeboat = req.lifeboatAddress.trim();
+      const newLifeboat = !requestedLifeboat && req.createLifeboatIfEmpty ? Keypair.random() : null;
+      if (!newLifeboat) assertStellarAddress(requestedLifeboat, "Lifeboat destination");
+      const lifeboatAddr = newLifeboat?.publicKey() ?? requestedLifeboat;
+
+      const stages: DeployStage[] = [
+        "passkey",
+        "fee_account",
+        ...(newLifeboat ? (["lifeboat_account"] as const) : []),
+        "deploy",
+        "seed",
+      ];
+      if (req.onProgress) {
+        for (const stage of stages) {
+          req.onProgress(stage);
+          await new Promise((resolve) => setTimeout(resolve, PREVIEW_STAGE_MS));
+        }
+      }
+
       const nowSec = nowProvider();
       const addr = `preview-vault-${Date.now().toString(36)}`;
-      const lifeboatAddr = req.lifeboatAddress.trim() || PREVIEW_LIFEBOAT;
       const passkey = createVirtualPasskey(`${req.passkeyMode} device key`);
-      const dailyStroops = BigInt(Math.round(Number.parseFloat(req.dailyLimitXlm || "100") * 1e7));
-      const seedStroops = BigInt(Math.round(Number.parseFloat(req.seedXlm || "1000") * 1e7));
       const bucketSecs = Math.max(10, Math.floor(req.windowSecs / 24));
 
       const status: VaultStatusV2 = {
@@ -330,7 +373,7 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
         },
         policy: {
           spendToken: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
-          dailyLimitStroops: dailyStroops,
+          dailyLimitStroops,
           windowSecs: req.windowSecs,
           bucketSecs,
           recoveryDelaySecs: req.recoveryDelaySecs,
@@ -340,7 +383,7 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
           headBucket: Math.floor(nowSec / bucketSecs),
           buckets: new Array<bigint>(ALLOWANCE_BUCKETS).fill(0n),
           spentRollingStroops: 0n,
-          remainingAllowanceStroops: dailyStroops,
+          remainingAllowanceStroops: dailyLimitStroops,
         },
         frozen: false,
         recovery: null,
@@ -357,6 +400,7 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
           label: `${req.label.trim() || "New vault"} (simulated)`,
           isDemo: true,
           latestLedger: ++previewSeq,
+          clockOffsetSec: 0,
           balanceStroops: seedStroops,
           extraBalances: [],
           status,
@@ -368,7 +412,7 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
             timestampSec: nowSec,
             actionKind: "deploy",
             description: `Created preview vault with ${formatXlmAmount(seedStroops)}`,
-            keysUsed: "both",
+            keysUsed: "none",
             outcome: "posted",
             detail: "Simulated vault creation in browser memory",
           },
@@ -376,23 +420,38 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
       };
       vaults.set(addr, record);
       activeId = addr;
-      return { vaultAddress: addr, lifeboatAddress: lifeboatAddr, passkey, snapshot: record.snapshot };
+      return {
+        vaultAddress: addr,
+        lifeboatAddress: lifeboatAddr,
+        generatedLifeboatSecret: newLifeboat?.secret(),
+        passkey,
+        offlineKey: req.offlineKey,
+        passkeySaved: true,
+      };
     },
     async predictFactoryAddress(params) {
-      const tag = `${params.saltHex.slice(0, 6)}${params.pqPubkeyHex.slice(0, 6)}${params.lifeboatAddress.slice(0, 6)}`
-        .toUpperCase()
-        .replace(/[^A-Z2-7]/g, "A");
-      return `CD${tag.padEnd(54, "7").slice(0, 54)}`;
+      const boundFields = [
+        params.saltHex,
+        params.passkeyPubkeyHex,
+        params.pqTier,
+        params.pqPubkeyHex,
+        params.dailyLimitStroops,
+        params.windowSecs,
+        params.lifeboatAddress,
+      ].join("|");
+      return StrKey.encodeContract(sha256(new TextEncoder().encode(boundFields)));
     },
     async send(req: SendTxRequest): Promise<ActionReceiptResult> {
+      assertStellarAddress(req.recipient, "Recipient");
       const rec = requireActive();
       const nowSec = nowProvider();
       const st = syncAllowanceSnapshot(rec.snapshot.status, nowSec);
       const needsBoth =
         req.action === "approve" || st.frozen || req.amountStroops > st.allowance.remainingAllowanceStroops;
+      assertSendable(req, { needsBoth, balanceStroops: rec.snapshot.balanceStroops });
 
       if (req.forcePasskeyOnly && needsBoth) {
-        const errorCode = st.frozen && req.action === "transfer" ? 20 : 7;
+        const errorCode = st.frozen ? 20 : 7;
         const errorName = errorCode === 20 ? "PasskeyFrozen" : "QuantumCoSignRequired";
         const detail =
           errorCode === 20
@@ -425,18 +484,15 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
         throw new Error("Offline ML-DSA recovery sheet required to co-sign this transaction.");
       }
       if (req.offlineSecret && req.offlineSecret.sha256Hex !== st.offlineKey.pubkeySha256Hex) {
-        throw new Error("Recovery sheet does not match the vault's configured offline key fingerprint.");
+        throw new Error("This recovery sheet does not match this vault's current offline key.");
       }
 
-      const usedBoth = needsBoth && Boolean(req.offlineSecret);
+      const usedBoth = Boolean(req.offlineSecret);
       advanceBucketInPlace(rec, nowSec, usedBoth ? 0n : req.amountStroops);
       if (req.action === "transfer") {
         rec.snapshot = {
           ...rec.snapshot,
-          balanceStroops:
-            rec.snapshot.balanceStroops > req.amountStroops
-              ? rec.snapshot.balanceStroops - req.amountStroops
-              : 0n,
+          balanceStroops: rec.snapshot.balanceStroops - req.amountStroops,
         };
       }
       const entry: VaultLogEntry = {
@@ -453,7 +509,7 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
         keysUsed: usedBoth ? "both" : "passkey",
         outcome: "posted",
         detail: usedBoth
-          ? "Simulated passkey + ML-DSA co-signature; daily allowance untouched"
+          ? "Simulated passkey + ML-DSA co-signature; passkey limit not used"
           : "Simulated passkey spend within rolling cap",
       };
       rec.logs = [entry, ...rec.logs];
@@ -541,7 +597,7 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
       const rec = requireActive();
       const nowSec = nowProvider();
       if (offlineSecret.sha256Hex !== rec.snapshot.status.offlineKey.pubkeySha256Hex) {
-        throw new Error("Offline recovery sheet does not match this vault.");
+        throw new Error("This recovery sheet does not match this vault's current offline key.");
       }
       const replacement = createVirtualPasskey(`${passkeyMode} replacement passkey`);
       const eta = nowSec + rec.snapshot.status.policy.recoveryDelaySecs;
@@ -571,7 +627,7 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
         detail: `Simulated timelock (${rec.snapshot.status.policy.recoveryDelaySecs}s)`,
       };
       rec.logs = [entry, ...rec.logs];
-      return { etaTimestamp: eta, replacementPasskey: replacement, result: { logEntry: entry, snapshot: rec.snapshot } };
+      return { etaTimestamp: eta, replacementPasskey: replacement, replacementSaved: true, result: { logEntry: entry, snapshot: rec.snapshot } };
     },
     async vetoRecovery() {
       const rec = requireActive();
@@ -632,9 +688,15 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
       rec.logs = [entry, ...rec.logs];
       return { logEntry: entry, snapshot: rec.snapshot };
     },
-    async rotateOfflineKey(newOfflineKey) {
+    async rotateOfflineKey(newOfflineKey, currentOfflineKey) {
       const rec = requireActive();
       const nowSec = nowProvider();
+      if (!currentOfflineKey) {
+        throw new Error("Enter your current offline recovery sheet code first to authorize key rotation.");
+      }
+      if (currentOfflineKey.sha256Hex !== rec.snapshot.status.offlineKey.pubkeySha256Hex) {
+        throw new Error("The current recovery sheet does not match this vault's current offline key.");
+      }
       rec.offlineKey = newOfflineKey;
       rec.snapshot = {
         ...rec.snapshot,
@@ -659,6 +721,7 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
       return { logEntry: entry, snapshot: rec.snapshot };
     },
     async proposeLifeboat(newLifeboat, offlineSecret) {
+      assertStellarAddress(newLifeboat, "Lifeboat destination");
       const rec = requireActive();
       const nowSec = nowProvider();
       if (offlineSecret.sha256Hex !== rec.snapshot.status.offlineKey.pubkeySha256Hex) {
@@ -750,40 +813,51 @@ export function createMockVaultAdapter(nowProvider: () => number = () => Math.fl
         ledger: ++previewSeq,
         summary: matches
           ? `Simulated local match for fingerprint ${sheetKey.fingerprint}`
-          : `Fingerprint ${sheetKey.fingerprint} does not match preview vault key`,
+          : `Fingerprint ${sheetKey.fingerprint} does not match this vault's current offline key`,
       };
     },
     async runInspectorProbes(): Promise<ProbeResult[]> {
+      // A separate preview keeps the refusals out of the visitor's own vault and log.
+      const scratch = createMockVaultAdapter(nowProvider);
+      const tryPasskeyOnly = async (
+        id: string,
+        label: string,
+        action: SendTxRequest["action"],
+        detail: string,
+      ): Promise<ProbeResult> => {
+        const { logEntry } = await scratch.send({
+          action,
+          recipient: DEFAULT_RECIPIENT,
+          recipientLabel: "Cloud provider",
+          amountStroops: 500_0000000n,
+          forcePasskeyOnly: true,
+        });
+        const outcome =
+          logEntry.outcome === "refused" ? `#${logEntry.errorCode} ${logEntry.errorName}` : logEntry.outcome;
+        return {
+          id,
+          label,
+          expectedOutcome: "#7 QuantumCoSignRequired",
+          actualOutcome: `${outcome} (simulated)`,
+          passed: outcome === "#7 QuantumCoSignRequired",
+          detail,
+        };
+      };
       return [
-        {
-          id: "sim-probe-over-limit",
-          label: "Over-allowance transfer (passkey only)",
-          expectedOutcome: "#7 QuantumCoSignRequired",
-          actualOutcome: "#7 QuantumCoSignRequired (simulated)",
-          passed: true,
-          detail: "2,500.00 XLM passkey-only blocked in preview engine",
-        },
-        {
-          id: "sim-probe-approve",
-          label: "Token approve() bypass (passkey only)",
-          expectedOutcome: "#7 QuantumCoSignRequired",
-          actualOutcome: "#7 QuantumCoSignRequired (simulated)",
-          passed: true,
-          detail: "Non-transfer SAC call forced to dual-key tier in preview engine",
-        },
-        {
-          id: "sim-probe-verifier",
-          label: "ML-DSA-65 sheet verify check",
-          expectedOutcome: "true (FIPS 204 valid)",
-          actualOutcome: "true (local simulated)",
-          passed: true,
-          detail: "3,309-byte ML-DSA-65 signature verified locally by @noble/post-quantum",
-        },
+        await tryPasskeyOnly(
+          "sim-probe-over-limit",
+          "Over-allowance transfer (passkey only)",
+          "transfer",
+          "500.00 XLM passkey-only transfer tried on a temporary preview vault",
+        ),
+        await tryPasskeyOnly(
+          "sim-probe-approve",
+          "Token approve() bypass (passkey only)",
+          "approve",
+          "500.00 XLM passkey-only approve() tried on a temporary preview vault",
+        ),
+        runLocalMldsaProbe(),
       ];
     },
   };
-}
-
-export function generatePreviewPqTier(tier: PqTier = 65): DerivedPqKeypair {
-  return generateRecoverySheetKey(tier);
 }

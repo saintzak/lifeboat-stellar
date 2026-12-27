@@ -1,5 +1,5 @@
 import { ArrowSquareOut, CheckCircle, Play, WarningCircle } from "@phosphor-icons/react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { VaultAdapter } from "../adapters/VaultAdapter.ts";
 import { formatByteSize } from "../domain/format.ts";
 import { POLICY_MATRIX_ROWS } from "../domain/policy.ts";
@@ -14,7 +14,6 @@ interface InspectorScreenProps {
 
 export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreenProps) {
   const isMock = adapter.modeName === "mock";
-  const isV1Manifest = manifest.version < 2;
 
   const [probes, setProbes] = useState<ProbeResult[] | null>(null);
   const [runningProbes, setRunningProbes] = useState(false);
@@ -24,6 +23,7 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
   const [saltPreview, setSaltPreview] = useState("00112233445566778899aabbccddeeff");
   const [predictedAddr, setPredictedAddr] = useState<string | null>(null);
   const [predictError, setPredictError] = useState<string | null>(null);
+  const latestPredict = useRef(0);
 
   const handleRunProbes = async () => {
     setRunningProbes(true);
@@ -39,6 +39,7 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
   };
 
   const handlePredict = async (nextSalt: string) => {
+    const predictId = ++latestPredict.current;
     setSaltPreview(nextSalt);
     setPredictError(null);
     try {
@@ -51,8 +52,9 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
         windowSecs: snapshot.status.policy.windowSecs,
         lifeboatAddress: snapshot.status.lifeboat.address,
       });
-      setPredictedAddr(addr);
+      if (predictId === latestPredict.current) setPredictedAddr(addr);
     } catch (err) {
+      if (predictId !== latestPredict.current) return;
       setPredictedAddr(null);
       setPredictError(err instanceof Error ? err.message : String(err));
     }
@@ -175,7 +177,7 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
           >
             <div className="flex items-center justify-between gap-2 text-[12px]" style={{ color: "var(--engine-ink-2)" }}>
               <span>mldsa-verifier ({formatByteSize(manifest.contracts.mldsaVerifier.wasmBytes)})</span>
-              <span>{isV1Manifest ? "v1 deployment" : "v2 live"}</span>
+              <span>v2 live</span>
             </div>
             <div className="mt-2">
               <AddressChip
@@ -194,7 +196,7 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
           >
             <div className="flex items-center justify-between gap-2 text-[12px]" style={{ color: "var(--engine-ink-2)" }}>
               <span>lifeboat-factory ({formatByteSize(manifest.contracts.lifeboatFactory.wasmBytes)})</span>
-              <span>{isV1Manifest ? "v1 deployment · v2 pending" : "v2 live"}</span>
+              <span>v2 live</span>
             </div>
             <div className="mt-2">
               <AddressChip
@@ -213,7 +215,7 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
           >
             <div className="flex items-center justify-between gap-2 text-[12px]" style={{ color: "var(--engine-ink-2)" }}>
               <span>lifeboat-account WASM ({formatByteSize(manifest.contracts.lifeboatAccountWasm.wasmBytes)})</span>
-              <span>{isV1Manifest ? "v1 WASM · v2 pending" : "v2 live"}</span>
+              <span>v2 live</span>
             </div>
             <div className="mt-2">
               <AddressChip
@@ -235,7 +237,7 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
             Anti-squatting address binding (predict_address)
           </h2>
           <p className="mt-1 text-[13px]" style={{ color: "var(--engine-ink-2)" }}>
-            The factory hashes <code className="font-ledger-mono">salt || passkey || pq_key || policy || lifeboat</code> before deployment so an attacker cannot pre-deploy your target address with different keys.
+            The factory hashes your salt, passkey, offline key, policy and lifeboat address together before deployment so an attacker cannot pre-deploy your target address with different keys. This form fills in a placeholder offline key and credential ID, so the result is an example and not the address of the vault you have open.
           </p>
           <div className="mt-3 flex flex-wrap items-center gap-3">
             <input
@@ -275,7 +277,7 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
             )}
           </div>
           {predictError && (
-            <p className="mt-2 text-[12px]" style={{ color: "var(--engine-refused)" }}>
+            <p role="alert" className="mt-2 text-[12px]" style={{ color: "var(--engine-refused)" }}>
               Address prediction failed: {predictError}
             </p>
           )}
@@ -286,7 +288,12 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
           <h2 className="font-ledger-serif text-[20px] font-semibold">
             Authorization policy matrix (policy-matrix.json)
           </h2>
-          <div className="mt-3 overflow-x-auto border border-[var(--engine-rule)]">
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label="Authorization policy matrix"
+            className="mt-3 overflow-x-auto border border-[var(--engine-rule)]"
+          >
             <table className="w-full min-w-[700px] border-collapse text-left text-[13px]">
               <thead>
                 <tr
@@ -341,6 +348,7 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
                 <button
                   key={tab}
                   type="button"
+                  aria-pressed={proofFilter === tab}
                   onClick={() => setProofFilter(tab)}
                   className="px-2.5 py-1 font-medium"
                   style={{
@@ -409,6 +417,9 @@ export function InspectorScreen({ adapter, snapshot, manifest }: InspectorScreen
             Raw get_status() snapshot
           </h2>
           <pre
+            tabIndex={0}
+            role="region"
+            aria-label="Raw get_status() snapshot"
             className="mt-2 overflow-x-auto p-4 font-ledger-mono text-[12px] leading-relaxed"
             style={{
               backgroundColor: "var(--engine-surface)",

@@ -32,11 +32,13 @@ No environment variables, API keys, or secrets are required. Run `npm run demo` 
 git clone https://github.com/saintzak/lifeboat-stellar.git
 cd lifeboat-stellar
 npm ci
-npm run verify:blocks   # checks all 19 Testnet proofs and live probes, then exits
-npm run demo            # serves http://localhost:5173 against live Testnet until you stop it
+npm run verify:blocks
+npm run demo
 ```
 
-> `npm run verify:blocks` checks Soroban RPC first. Once a transaction leaves the RPC history window (about 7 days), the script uses Horizon instead. Horizon confirms the ledger and the success or failure of each transaction. For the four refused transactions it confirms the contract call failed, but not the numeric error code. Those codes are recorded in [`testnet-proofs.json`](./src/deployments/testnet-proofs.json).
+`npm run verify:blocks` checks all 19 Testnet proofs and the live probes, then exits. `npm run demo` serves `http://localhost:5173` against live Testnet until you stop it.
+
+> `npm run verify:blocks` checks Soroban RPC first. Once a transaction leaves the RPC history window (about 7 days), the script uses Horizon instead. If RPC is down, it still checks all 19 transactions through Horizon, then exits with an error because the live probes could not run. Horizon confirms the ledger and the success or failure of each transaction. For the four refused transactions it confirms the contract call failed, but not the numeric error code. Those codes are recorded in [`testnet-proofs.json`](./src/deployments/testnet-proofs.json).
 
 - Live Dual-Key Reserve TX (`secp256r1` + `ML-DSA-65`, Step 8): [`81da6f5c...`](https://stellar.expert/explorer/testnet/tx/81da6f5cc81aade862e304c88f60bdcf3a0ba341113a5b862ccd4dc7872147ae)
 - Live On-Chain Policy Rejection (`error 7 QuantumCoSignRequired`, Step 6): [`21591fb8...`](https://stellar.expert/explorer/testnet/tx/21591fb83b27a88ad65ac824bf71e0209c8ba6c4f3789795d5812470eacfd022)
@@ -65,8 +67,8 @@ npm run demo            # serves http://localhost:5173 against live Testnet unti
 |---|---:|---|
 | **Working product** | `30 pts` | Live HTTPS console ([`lifeboat-stellar.vercel.app`](https://lifeboat-stellar.vercel.app)) + deterministic offline replay (`?preview=mock`); `npm run verify:blocks` confirms 19/19 live Testnet v2 proofs (RPC + archival Horizon fallback) across 3 deployed showcase vaults (`Main`, `Evacuation`, `Recovery`) extended `+3,000,000` ledgers; CI green (`stellar contract build`, `cargo test --workspace`, `npm test`, `npm run build`). |
 | **Innovation** | `25 pts` | First-principles asymmetric custody pairing Protocol 30 ("Bell") native `ml_dsa_44/65/87_verify` ([`mldsa-verifier`](./contracts/mldsa-verifier/src/lib.rs)) with WebAuthn L3 `secp256r1` inside `CustomAccountInterface::__check_auth`, a 25-bucket rolling window eliminating fixed-window `2x` boundary bursts, single-key fault-isolated `evacuate()`, and anti-squatting `lifeboat-factory` bound salts. |
-| **Market fit** | `25 pts` | Targets Stellar treasury operators, long-horizon holders, and wallet builders with instant device passkeys for daily spending, rejection of passkey-only `approve()` calls, printable offline `8x7` Crockford Base32 + SVG QR sheets ([`recoverySheet.ts`](./src/keys/recoverySheet.ts)), and `< 2%` Protocol 30 CPU budget (`0.0014410` to `0.0019641 XLM` Testnet fees). |
-| **Code quality** | `20 pts` | Modular Rust workspace (`lifeboat-types`, `mldsa-verifier`, `lifeboat-factory`, `lifeboat-account` split across `allowance.rs`, `webauthn.rs`, `recovery.rs`, `lifeboat.rs`, `policy.rs`); single-source [`policy-matrix.json`](./policy-matrix.json) verified across `21 x 4 = 84` auth cells, 7 threat scenarios, and `1,000`-case `proptest` (`14/14` Rust tests, `20/20` Vitest tests, `0` warnings, [`LICENSE`](./LICENSE)). |
+| **Market fit** | `25 pts` | Targets Stellar treasury operators, long-horizon holders, and wallet builders with instant device passkeys for daily spending, rejection of passkey-only `approve()` calls, printable offline `8x7` Crockford Base32 + SVG QR sheets ([`recoverySheet.ts`](./src/keys/recoverySheet.ts)), and at most `2.07%` of the Protocol 30 CPU budget declared by any recorded transaction (`0.0014410 XLM` for the passkey send, `0.0019641 XLM` for the dual-key send). |
+| **Code quality** | `20 pts` | Modular Rust workspace (`lifeboat-types`, `mldsa-verifier`, `lifeboat-factory`, `lifeboat-account` split across `allowance.rs`, `webauthn.rs`, `recovery.rs`, `lifeboat.rs`, `policy.rs`); single-source [`policy-matrix.json`](./policy-matrix.json) verified across 76 authorization cells plus 2 permissionless actions, 7 threat scenarios, and `1,000`-case `proptest` (`14/14` Rust tests, `77/77` Vitest tests, `0` compiler warnings, [`LICENSE`](./LICENSE)). |
 
 ---
 
@@ -101,11 +103,11 @@ Soroban Protocol 30 Smart Account (contracts/lifeboat-account)
 ```
 
 Key architectural guarantees:
-1. **Single-Source Policy Matrix:** [`policy-matrix.json`](./policy-matrix.json) defines all 25 `LifeboatError` variants and 21 authorization rows, tested verbatim in Rust (`matrix_tests`) across all `21 x 4 = 84` signer combinations and reused by [`src/domain/policy.ts`](./src/domain/policy.ts) and [`src/lib/soroban/lifeboatClient.ts`](./src/lib/soroban/lifeboatClient.ts).
+1. **Single-Source Policy Matrix:** [`policy-matrix.json`](./policy-matrix.json) defines all 25 `LifeboatError` variants and 21 authorization rows, tested in Rust (`matrix_tests`): 19 authorized actions with 4 signer combinations each (76 cells), plus 2 permissionless actions. The same file is reused by [`src/domain/policy.ts`](./src/domain/policy.ts) and [`src/lib/soroban/lifeboatClient.ts`](./src/lib/soroban/lifeboatClient.ts).
 2. **Offline Printable Recovery Sheet (`8x7` Crockford Base32 + Offline SVG QR):** [`src/keys/recoverySheet.ts`](./src/keys/recoverySheet.ts) encodes a 32-byte seed + tier byte + 16-bit SHA-256 checksum into 56 Crockford symbols and derives deterministic `ML-DSA-44/65/87` keys in browser memory only; nothing touches disk unless the operator explicitly clicks `Save .txt`.
-3. **Anti-Squatting Bound-Salt Factory:** [`contracts/lifeboat-factory`](./contracts/lifeboat-factory/src/lib.rs) hashes `domain || user_salt || passkey || pq_key || policy || lifeboat_address` so front-runners cannot claim a predicted `C...` address with swapped signers or destination.
+3. **Anti-Squatting Bound-Salt Factory:** [`contracts/lifeboat-factory`](./contracts/lifeboat-factory/src/lib.rs) hashes the XDR of one `BoundSaltInput` struct (`domain`, `user_salt`, `passkey`, `pq_key`, `policy`, `lifeboat_address`) with SHA-256, so front-runners cannot claim a predicted `C...` address with swapped signers or destination.
 
-![Example offline sheet (fingerprint 91A3-FA0A, never deployed to any vault) with hardware WebAuthn passkey and printable 8x7 Crockford Base32 backup](./docs/screenshots/new-vault-sheet.png)
+![Example offline sheet (fingerprint DF63-6285, never deployed to any vault) with hardware WebAuthn passkey and printable 8x7 Crockford Base32 backup](./docs/screenshots/new-vault-sheet.png)
 
 ---
 
@@ -113,22 +115,22 @@ Key architectural guarantees:
 
 | Scenario | Attacker Capability | On-Chain Defense & Outcome | Verified Test / Live Testnet Proof |
 |---|---|---|---|
-| **1. Stolen unlocked phone** | Holds active `secp256r1` passkey | Capped to remaining 25-bucket allowance; blocked from reserve sends (error 7), `approve()` (error 7), and unfreeze; offline key freezes (error 20) or sweeps XLM and registered tokens via `evacuate()` | `case1_stolen_phone_offline_freeze_and_evacuate`, Steps 6, 7, 9, 10, 16 |
-| **2. Compromised offline paper sheet** | Holds `ML-DSA` recovery seed | Cannot transfer or approve (`MissingPasskeySig`, error 6); starting recovery opens public timelock; active phone calls `veto_recovery` and rotates key (`rotate_offline_key` clears pending recovery). If nobody vetoes before finalization, the thief controls both keys. | `case2_compromised_offline_sheet_veto_and_rotate`, Steps 12, 13, 14 |
+| **1. Stolen unlocked phone** | Holds active `secp256r1` passkey | Capped to remaining 25-bucket allowance; blocked from reserve sends (error 7), `approve()` (error 7), and unfreeze; offline key freezes (error 20) or sweeps XLM and registered tokens via `evacuate()`. The thief can also veto every recovery, so evacuate instead of waiting for one. Tokens that are not registered for the sweep can stay stuck in the vault. | `case1_stolen_phone_offline_freeze_and_evacuate`, Steps 6, 7, 9, 10, 16 |
+| **2. Compromised offline paper sheet** | Holds `ML-DSA` recovery seed | Cannot transfer or approve (`MissingPasskeySig`, error 6); starting recovery opens public timelock; active phone calls `veto_recovery` and rotates key (`rotate_offline_key` clears pending recovery). Rotating needs both keys, so the owner must still have a copy of the sheet. The thief can also freeze the vault, evacuate it to the Lifeboat address, and cancel a Lifeboat change. If nobody vetoes before finalization, the thief controls both keys. | `case2_compromised_offline_sheet_veto_and_rotate`, Steps 12, 13, 14 |
 | **3. Lost / destroyed phone** | None (owner holds offline sheet) | `initiate_recovery` requires `ML-DSA`; blocked before ETA (error 17); permissionless `finalize_recovery` swaps passkey while preserving `frozen` state & rolling allowance | `case3_lost_phone_legitimate_recovery_preserves_freeze_and_allowance`, Steps 17, 18, 19 |
-| **4. Malicious secondary/paused token during evacuation** | Broken/paused SAC contract in `sweep_tokens` | `evacuate()` freezes vault first, then isolates each SAC `balance`/`transfer` in `try_invoke_contract` so a token call that fails is skipped while XLM and healthy tokens are swept | `case4_evacuate_resilient_to_broken_secondary_token` (broken-token skip); Step 16 (healthy multi-asset sweep) |
+| **4. Malicious secondary/paused token during evacuation** | Broken/paused SAC contract in `sweep_tokens` | `evacuate()` freezes vault first, then isolates each SAC `balance`/`transfer` in `try_invoke_contract` so a token call that fails is skipped while XLM and healthy tokens are swept. A token that uses up the transaction's resource limits can still make the whole evacuation fail, so register only tokens you trust. | `case4_evacuate_resilient_to_broken_secondary_token` (broken-token skip); Step 16 (healthy multi-asset sweep) |
 | **5. Batched transfer split & `approve()` trap** | Batches sub-cap SAC transfers or calls `approve()` | Sums all `spend_token::transfer(from==self)` in batch (`120 > 100 -> error 7`); any non-transfer call forces both keys | `case5_multi_transfer_batch_accumulation_and_approve_block`, Step 7 |
 | **6. Cloned passkey / JSON prefix / missing UV** | Replayed `signCount` or injected JSON key | Enforces strict 91-byte L3 `clientDataJSON` prefix (error 13), optional `rpIdHash` (error 12), `UP` (error 10), `UV` (error 11); accepts synced passkeys reporting constant `signCount = 0` and enforces strictly monotonic progression once nonzero (`signCount > 0`, error 14 `PasskeyCloneSuspected`) | `case6_webauthn_strict_l3_prefix_uv_rpid_and_clone_counter` |
 | **7. Rogue Lifeboat redirect** | Attempts to re-route evacuation destination | Self-referential address blocked (error 21); changes require both keys + timelock delay (error 23), cancellable by either key alone | `case7_lifeboat_destination_timelock_and_single_key_cancel` |
 | **8. Fixed-window boundary `2x` spend burst** | Spends at window end then immediately after reset | Tracks 24 sub-buckets plus 1 active head bucket (spends expire 24-25 hours later on a 24h window); guarantees `total_spent <= daily_limit` over any span `<= window_secs` (verified against exact timestamps across 1,000 random traces) | `proptest_25_bucket_rolling_window_never_allows_burst` (1,000 cases) |
 | **9. Factory address squatting** | Front-runs deployer with swapped signer or cap | `bound_salt` commits to all keys, policy parameters, and Lifeboat address before `deploy_contract`. The sweep-token list is not bound, so check it after deployment. | `bound_salt_prevents_squatting_and_predict_matches_deploy`, Step 3 |
-| **10. Quantum attacker breaks `secp256r1` (P-256)** | Forges passkey signatures without holding `ML-DSA` key | Arbitrary reserve transfers, `token_approve()`, and rule changes still require `ML-DSA`, limiting an attacker to the remaining daily passkey limit or calling `veto_recovery` until the owner runs `freeze` or `evacuate()` with the offline key. Because single-key `evacuate()` sweeps only to `lifeboat_address`, pointing it to a post-quantum `C...` smart-contract vault keeps reserve transfers gated by `ML-DSA` all the way to a non-classical destination | `policy-matrix.json` (`evacuate`, `transfer_over_allowance`, `token_approve`), Steps 6-8, 16 |
+| **10. Quantum attacker breaks `secp256r1` (P-256)** | Forges passkey signatures without holding `ML-DSA` key | Reserve transfers, `token_approve()`, and rule changes still require `ML-DSA`. The forger can spend the remaining daily passkey limit, call `veto_recovery` or `cancel_lifeboat_change`, and call `freeze` or `evacuate()`, which sweeps the whole vault to `lifeboat_address`. **This only holds end to end if that address is also post-quantum.** The console's default lifeboat and all three showcase vaults use classical `G...` (`ed25519`) addresses, so an attacker who can also break `ed25519` could evacuate the vault and then take the funds. Use another Lifeboat vault (`C...`) as the destination to close this gap | `policy-matrix.json` (`evacuate`, `transfer_over_allowance`, `token_approve`), Steps 6-8, 16 |
 
 ---
 
 ## Protocol 30 Benchmarks (Soroban Budget)
 
-Verified against live Testnet network configuration (`stellar network settings --network testnet`: `tx_max_instructions = 400,000,000`, `tx_memory_limit = 41,943,040 B`) and measured via Soroban host `env.cost_estimate().budget()` in `cargo test --workspace`:
+Verified against live Testnet network configuration (`stellar network settings --network testnet`: `tx_max_instructions = 400,000,000`, `tx_memory_limit = 41,943,040 B`) and measured via Soroban host `env.cost_estimate().budget()` in `cargo test --workspace`. The tests register the contracts natively, so these figures cover the cryptography and host calls but **not** WASM execution. Use them to compare signature paths, not as the cost of a live transaction:
 
 | Path | Cryptography Verified | CPU Instructions | % of TX Budget | Memory |
 |---|---|---:|---:|---:|
@@ -138,22 +140,32 @@ Verified against live Testnet network configuration (`stellar network settings -
 | Dual-Key Reserve (`ML-DSA-87`) | `secp256r1` + FIPS 204 `ML-DSA-87` | `7,364,101` | `1.84%` | `201,370 B` |
 | `mldsa-verifier.verify_payload_65` | Standalone FIPS 204 host function | `2,559,951` | `0.64%` | `57,529 B` |
 
+Recorded Testnet transactions declare more, because they run the deployed WASM and include the token transfer. These are the instruction limits in the signed transactions, readable on Stellar Expert or Horizon:
+
+| Recorded transaction | Declared CPU instructions | % of TX Budget |
+|---|---:|---:|
+| Step 5: passkey send, 35 XLM | `4,659,019` | `1.16%` |
+| Step 8: dual-key send with `ML-DSA-65`, 2,500 XLM | `7,278,088` | `1.82%` |
+| Step 14: rotate the `ML-DSA-65` key (highest of the 19) | `8,280,364` | `2.07%` |
+
 ![Maritime Navy Protocol Inspector showing live Stellar Testnet RPC probe results and deployed v2 contracts](./docs/screenshots/protocol-inspector.png)
 
 ---
 
 ## Live Stellar Testnet v2 Deployment (Extended to Ledger `~9,282,378`)
 
-All contracts, WASMs, showcase vaults, and the test EURC SAC were extended by `3,000,000` ledgers (~174 days at Testnet's `5.0s` target ledger close time; `max_entry_ttl = 3,110,400`). Full transaction manifest: [`src/deployments/testnet-proofs.json`](./src/deployments/testnet-proofs.json).
+All contracts, WASMs, showcase vaults, and the test EURC SAC were extended by `3,000,000` ledgers (~174 days at Testnet's `5.0s` target ledger close time; `max_entry_ttl = 3,110,400`). The token balances of the showcase vaults are separate entries and were not extended. They stay readable until about mid-January 2027 (ledgers 6,800,707 to 6,800,739). Full transaction manifest: [`src/deployments/testnet-proofs.json`](./src/deployments/testnet-proofs.json).
 
 | Artifact / Vault | Size / Role | Address / WASM Hash |
 |---|---|---|
 | `mldsa-verifier` v2 | `2,758 B` (FIPS 204 verifier) | `CD4R2YBEAPAZ34TRTJ33KU5M5XRAS65NAQ7NPZJPU4TARW2XAR5Y4V3J` |
 | `lifeboat-factory` v2 | `9,105 B` (Bound-salt factory) | `CBAUF2743BW743BU4KKYZ2Q3BTG3RLIRZXGD7K7PPGJ6OZ5Z6MEPRUJQ` |
 | `lifeboat-account` v2 WASM | `27,647 B` (Smart account) | `d7c75b35e9edd1a6b87df98315dd64f1e9348bcf95704a5caf7829c74edb0eea` |
-| Main Showcase Vault | `ML-DSA-65`, `465 XLM + 420 EURC` | `CCSYCU3KXCB3CFWXJQPH65XJKWRV464A2MAVGXPPX6SNUQRXYOEKSVUG` |
+| Main Showcase Vault | `ML-DSA-65`, `465 XLM + 420 EURC` at recording time | `CCSYCU3KXCB3CFWXJQPH65XJKWRV464A2MAVGXPPX6SNUQRXYOEKSVUG` |
 | Evacuation Showcase Vault | `ML-DSA-44`, Multi-asset `evacuate()` | `CADOKUMLBIFKA44S2IDF5Y42NAHBPPC7233IETKTN7LVSJPQLYUNPUM3` |
 | Recovery Showcase Vault | `ML-DSA-87`, Preserves `frozen` + cap | `CCAV6UKCPE7FUM54B7XQYWPFDVU34FJUW7GBQWKZBETZVGB72FVWK4TW` |
+
+The CI job builds all three contracts from this source with `stellar contract build`. The WASM hashes in its log match the deployed hashes in the manifest.
 
 ---
 
@@ -168,28 +180,36 @@ All contracts, WASMs, showcase vaults, and the test EURC SAC were extended by `3
 
 ---
 
-## Build, Test & Redeploy Locally
+## Build & Test Locally
 
 ### Prerequisites
 - Node.js `>= 22.18.0`
-- Rust toolchain with `wasm32v1-none` target + Stellar CLI `>= 30.0.0` (only needed to recompile or redeploy contracts)
+- Only for the contracts: Rust `>= 1.91` with the WASM target (`rustup target add wasm32v1-none`) and Stellar CLI `>= 30.0.0`
 
 ### Commands
 
+Contracts: policy matrix, threat scenarios, benchmarks and the 1,000-case proptest. Build first, because the factory test loads the compiled account WASM.
+
 ```bash
-# 1. Run Rust smart-contract matrix (84 cells), scenarios, benchmarks, and 1,000-case proptest
 stellar contract build
 cargo test --workspace
+```
 
-# 2. Run TypeScript crypto, token contrast, ScVal v2 codecs, and Vite build
+Web console: unit tests, type check and production build.
+
+```bash
 npm test
 npm run build
+```
 
-# 3. Verify all 19 live Testnet v2 transactions & policy probes
-npm run verify:blocks
+### Redeploying your own copy
 
-# 4. Launch local UI against Testnet (or append ?preview=mock for offline exploration)
-npm run demo
+`deploy:testnet` and `e2e:testnet` overwrite `src/deployments/testnet.json` and `testnet-proofs.json`, which hold the addresses and transactions this README cites. Commit or copy them first, then run in this order:
+
+```bash
+stellar contract build
+npm run deploy:testnet
+npm run e2e:testnet
 ```
 
 ---
@@ -198,11 +218,12 @@ npm run demo
 
 - **Testnet prototype:** The contracts have not been independently audited. Do not use them with real funds.
 - **Passkey testing:** The 19 recorded proofs use software P-256 test keys. The browser WebAuthn flow was tested with Chromium's virtual authenticator, not yet with a physical device. Device passkeys need `localhost` or HTTPS.
-- **Public test keys:** The showcase passkeys are throwaway Testnet fixtures derived from fixed strings in `scripts/e2e-testnet.mjs`. They were never secret and control no real funds, but anyone can sign with them. If someone freezes or evacuates the main vault, its balance or status will change and `verify:blocks` will print a warning if it is frozen. The 19 recorded transactions are checked first and are unaffected.
+- **Public test keys:** The showcase passkeys are throwaway Testnet fixtures derived from fixed strings in `scripts/e2e-testnet.mjs`. They were never secret and control no real funds, but anyone can sign with them. If someone freezes or evacuates the main vault, its balance or status will change and `verify:blocks` will print a warning if it is frozen. Visitors cannot reopen a frozen showcase vault, because that also takes its offline key. The 19 recorded transactions are checked first and are unaffected.
 - **Browser storage:** Vaults created in the console with a simulated passkey keep that passkey's private key in this browser's `localStorage` so they survive a reload. A pending recovery stores its replacement passkey the same way. Device passkeys store only the public key and credential ID.
 - **Test EURC:** The EURC in the showcase vaults is a Testnet token issued by this project. It is not Circle's EURC and has no value.
 - **Short demo delays:** Showcase and console-created vaults use 60-second recovery and Lifeboat-change delays. Production vaults need much longer delays so the owner has time to react.
 - **Evacuation scope:** `evacuate` moves the spend token (XLM here) and up to 8 registered tokens. Failed token transfers are skipped. A `G...` Lifeboat address needs a trustline for each issued asset.
+- **Changing the window:** `update_policy` clears the spend history when `window_secs` changes, so the full passkey limit is available again right away. It takes both keys.
 - **Testnet resets:** Extended TTLs prevent archival but do not survive a Testnet reset, which removes contracts and transaction history, including from Horizon. After a reset, use the demo video or `?preview=mock` until the contracts are redeployed.
 
 ---

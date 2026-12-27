@@ -1,14 +1,14 @@
-import { computeNextRefill, computeRollingAllowanceView } from "../domain/allowance.ts";
-import { formatClockTime, formatDurationShort, formatXlmAmount } from "../domain/format.ts";
+import { computeNextRefill, type RollingAllowanceView } from "../domain/allowance.ts";
+import { formatClockTime, formatDurationShort, formatWindow, formatXlmAmount } from "../domain/format.ts";
 import type { VaultStatusV2 } from "../domain/types.ts";
 
 interface RefillStripProps {
   status: VaultStatusV2;
+  view: RollingAllowanceView;
   nowSec: number;
 }
 
-export function RefillStrip({ status, nowSec }: RefillStripProps) {
-  const view = computeRollingAllowanceView(status, nowSec);
+export function RefillStrip({ status, view, nowSec }: RefillStripProps) {
   const nextRefill = computeNextRefill(view, 0n, nowSec);
   const maxBucket = view.orderedBuckets.reduce(
     (max, v) => (v > max ? v : max),
@@ -19,23 +19,21 @@ export function RefillStrip({ status, nowSec }: RefillStripProps) {
     <div className="pt-2">
       <div className="flex flex-wrap items-baseline justify-between gap-2 text-[12px]">
         <span className="text-[var(--ink-2)]">
-          Passkey spending, last{" "}
-          {status.policy.windowSecs === 86_400
-            ? "24 hours"
-            : formatDurationShort(status.policy.windowSecs)}
+          Passkey spending, last {formatWindow(status.policy.windowSecs)}
         </span>
         <span className="tnum text-[var(--ink-2)]">
           {nextRefill
             ? `Next refill: ${formatXlmAmount(nextRefill.amountFreedStroops)} at ${formatClockTime(nextRefill.expiresAtSec)} (${formatDurationShort(nextRefill.secondsUntilRefill)})${status.frozen ? " (after unfreeze)" : ""}`
             : status.frozen
-              ? "Allowance full (frozen)"
-              : "Daily passkey limit full"}
+              ? "Full passkey limit available after unfreeze"
+              : "Full passkey limit available"}
         </span>
       </div>
 
       <div
         className="mt-2 flex h-7 items-end gap-[3px] border-b border-[var(--rule-strong)] pb-1"
-        aria-label="Rolling allowance history over 25 buckets"
+        role="img"
+        aria-label={`${formatXlmAmount(view.spentRollingStroops)} spent with the passkey in the last ${formatWindow(status.policy.windowSecs)}`}
       >
         {view.orderedBuckets.map((amt, idx) => {
           const heightPct =
@@ -61,7 +59,7 @@ export function RefillStrip({ status, nowSec }: RefillStripProps) {
       </div>
 
       <div className="mt-1 flex items-center justify-between text-[11px] text-[var(--ink-3)] tnum">
-        <span>{formatDurationShort(status.policy.windowSecs)} ago</span>
+        <span>{formatWindow(status.policy.windowSecs)} ago</span>
         <span>now</span>
       </div>
     </div>

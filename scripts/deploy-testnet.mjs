@@ -7,7 +7,6 @@ import {
   Networks,
   Operation,
   rpc,
-  scValToNative,
   TransactionBuilder,
   xdr,
 } from "@stellar/stellar-sdk";
@@ -15,6 +14,7 @@ import {
   createRpcServer,
   ensureFundedTestnetKeypair,
   nativeXlmSacId,
+  submitAndConfirm,
 } from "../src/lib/soroban/lifeboatClient.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -51,25 +51,7 @@ async function sendHostOp(server, signer, op) {
   const assembled = rpc.assembleTransaction(rawTx, sim).build();
   assembled.sign(signer);
 
-  const sent = await server.sendTransaction(assembled);
-  if (sent.status === "ERROR") {
-    throw new Error(`Send failed: ${JSON.stringify(sent.errorResult)}`);
-  }
-  for (let i = 0; i < 35; i++) {
-    const tx = await server.getTransaction(sent.hash);
-    if (tx.status === rpc.Api.GetTransactionStatus.SUCCESS) {
-      return {
-        hash: sent.hash,
-        ledger: tx.ledger,
-        returnValue: tx.returnValue ? scValToNative(tx.returnValue) : undefined,
-      };
-    }
-    if (tx.status === rpc.Api.GetTransactionStatus.FAILED) {
-      throw new Error(`Transaction failed: ${sent.hash}`);
-    }
-    await new Promise((r) => setTimeout(r, 1200));
-  }
-  throw new Error(`Timed out polling ${sent.hash}`);
+  return submitAndConfirm(server, assembled);
 }
 
 function readWasm(filename) {
